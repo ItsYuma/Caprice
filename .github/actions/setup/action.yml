@@ -1,0 +1,37 @@
+name: Setup
+description: Bun 1.4.4, Rust 1.99.1, and the libraries the shell links
+
+runs:
+  using: composite
+  steps:
+    - uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: 1.4.4
+    - uses: dtolnay/rust-toolchain@1.99.1
+      with:
+        components: rustfmt, clippy
+    - name: Linux packages
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y cmake pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libxdo-dev
+    - name: Windows CMake
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $install = & $vswhere -latest -products * -property installationPath
+          $bin = Join-Path $install.Trim() "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+          $env:PATH = "$bin;$env:PATH"
+        }
+        cmake --version
+    - name: CMake
+      if: runner.os == 'Linux'
+      shell: bash
+      run: cmake --version
+    - name: Install dependencies
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: bun install --frozen-lockfile

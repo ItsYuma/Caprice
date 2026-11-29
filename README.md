@@ -24,6 +24,8 @@ bun run dev
 
 `scripts\install.ps1` ignores the Microsoft Store `python.exe` alias, installs Python 3.12 for the current user, and installs the Visual C++ build tools. `bun run dev` puts `%USERPROFILE%\.cargo\bin` on `PATH`.
 
+A tag `v1.2.3` publishes `Caprice_1.2.3_x64-setup.exe` and `Caprice_1.2.3_x64_en-US.msi` on that GitHub release. The setup installs for the current user. The MSI installs for the machine. Neither file is signed. Settings writes the same `config.json`. The packages do not include a model endpoint.
+
 Rocky Linux 9, RHEL 9, and AlmaLinux 9 ship WebKitGTK 4.0, while the window links WebKitGTK 4.1. On those distributions, `scripts/install.sh` creates a Fedora container named `caprice` and `bun run dev` enters that container.
 
 Both install scripts download Underdog Woof and Underdog Bark, create a Python environment with `numpy`, and write `config.json` in your data directory. That directory is `~/.local/share/caprice` on Linux, `~/Library/Application Support/caprice` on macOS, and `%LOCALAPPDATA%\caprice` on Windows. `bun run dev` loads unset environment variables from `config.json`. The first launch compiles the Rust shell. Pass `--voice mira` to select Mira. An empty `--voice` or `juno` selects Juno.
