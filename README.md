@@ -11,6 +11,8 @@ bun run dev
 
 On Windows, run `powershell -ExecutionPolicy Bypass -File scripts\install.ps1` with the same two flags. The script installs the Visual C++ build tools, and `bun run dev` puts `%USERPROFILE%\.cargo\bin` on `PATH`. The installer writes `config.json` under the user data directory (`~/.local/share/caprice` on Linux, `~/Library/Application Support/caprice` on macOS, `%LOCALAPPDATA%\caprice` on Windows). Models live in that directory's `models` folder. `bun run dev` reads the config when the variables are unset. The first launch compiles the window. `--voice` is an optional HTTP voice.
 
+A tag `v1.2.3` publishes `Caprice_1.2.3_x64-setup.exe` and `Caprice_1.2.3_x64_en-US.msi` on that GitHub release. The setup installs for the current user. The MSI installs for the machine. Neither file is signed. Settings writes the same `config.json`. The packages do not include a model endpoint.
+
 Rocky Linux 9, RHEL 9, and AlmaLinux 9 ship WebKitGTK 4.0. The installer creates a Fedora container named `caprice` and the window runs there. `bun run dev` enters that container.
 
 The window is the chamfered box, with no title bar and no transcript. It says thinking, then shows a sine wave while the reply plays. The last 20 lines stay in `localStorage` for the next launch. The screen does not show them.

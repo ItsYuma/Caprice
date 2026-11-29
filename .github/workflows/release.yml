@@ -1,0 +1,120 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require a version tag
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          RELEASE_NAME: ${{ github.ref_name }}
+        run: |
+          version="${RELEASE_NAME#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Tag ${RELEASE_NAME} is not a version. Use v1.2.3."
+            exit 1
+          fi
+  check:
+    needs: version
+    permissions:
+      contents: read
+    uses: ./.github/workflows/check.yml
+
+  windows:
+    needs: check
+    runs-on: windows-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/desktop/src-tauri
+          shared-key: release
+      - name: Enable VBScript for WiX
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $enabled = $false
+          try {
+            $feature = Get-WindowsOptionalFeature -Online -FeatureName VBSCRIPT
+            if ($feature.State -ne "Enabled") {
+              Enable-WindowsOptionalFeature -Online -FeatureName VBSCRIPT -All -NoRestart | Out-Null
+            }
+            $enabled = $true
+          } catch {
+            Write-Host "Optional feature VBSCRIPT was not available: $($_.Exception.Message)"
+          }
+          if (-not $enabled) {
+            $caps = @(Get-WindowsCapability -Online | Where-Object { $_.Name -like "VBSCRIPT*" })
+            if ($caps.Count -eq 0) {
+              Write-Error "WiX light.exe needs VBSCRIPT, and this runner has neither the feature nor the capability."
+            }
+            foreach ($cap in $caps) {
+              if ($cap.State -ne "Installed") {
+                Add-WindowsCapability -Online -Name $cap.Name | Out-Null
+              }
+            }
+          }
+      - name: Package
+        shell: pwsh
+        env:
+          RELEASE_REF: ${{ github.ref }}
+          RELEASE_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $forwarded = @()
+          if ($env:RELEASE_REF.StartsWith("refs/tags/v")) {
+            $version = $env:RELEASE_NAME.Substring(1)
+            if ($version -notmatch '^\d+\.\d+\.\d+$') {
+              Write-Error "Tag $env:RELEASE_NAME is not a version. Use v1.2.3."
+            }
+            $path = Join-Path $env:RUNNER_TEMP "caprice-version.json"
+            Set-Content -LiteralPath $path -Encoding ascii -Value (@{ version = $version } | ConvertTo-Json -Compress)
+            $forwarded = @("--", "--config", $path)
+          }
+          & bun run package:windows @forwarded
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+      - name: List packages
+        shell: pwsh
+        run: Get-ChildItem -Recurse -File packages\desktop\src-tauri\target\release\bundle | Select-Object -ExpandProperty FullName
+      - uses: actions/upload-artifact@v4
+        with:
+          name: caprice-windows-${{ github.sha }}
+          path: |
+            packages/desktop/src-tauri/target/release/bundle/nsis/*-setup.exe
+            packages/desktop/src-tauri/target/release/bundle/msi/*.msi
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          fail_on_unmatched_files: true
+          files: |
+            packages/desktop/src-tauri/target/release/bundle/nsis/*-setup.exe
+            packages/desktop/src-tauri/target/release/bundle/msi/*.msi
+          body: |
+            Windows packages for this version.
+
+            - The `*-setup.exe` file installs Caprice for the current user and does not ask for an administrator.
+            - The `.msi` file installs Caprice for the machine.
+
+            The packages are not signed. Settings writes `%LOCALAPPDATA%\caprice\config.json`. The packages do not include a model endpoint.

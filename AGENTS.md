@@ -6,30 +6,33 @@ Annoying desktop companion. She talks, and she uses the computer when she calls 
 
 From the repo root, with Bun 1.4.4:
 
-| Command                       | What it does                                           |
-| ----------------------------- | ------------------------------------------------------ |
-| `bun install`                 | Install the workspace                                  |
-| `bun test`                    | Tests under `packages/` and `scripts/`                 |
-| `bun run lint`                | Oxlint, including anti-slop                            |
-| `bun fmt`                     | Format                                                 |
-| `bun run format:check`        | Format check                                           |
-| `bun run typecheck`           | `bun check` on each package                            |
-| `scripts/install.sh`          | Linux and macOS setup: tools and config                |
-| `scripts/install.ps1`         | Windows setup. Same flags as `scripts/install.sh`      |
-| `bun run dev`                 | Tauri window. Fills unset vars from the install config |
-| `bun run dev -- --release`    | Same window. The Rust shell uses the release profile   |
-| `cargo check`                 | Rust shell, from `packages/desktop/src-tauri`          |
-| `cargo test`                  | Rust shell tests, from `packages/desktop/src-tauri`    |
-| `cargo fmt`                   | Format the shell                                       |
-| `cargo clippy -- -D warnings` | Rust lints for the shell. Warnings fail                |
-| `cargo test`                  | League client, from `packages/games/league/rust`       |
-| `cargo clippy -- -D warnings` | League client, from `packages/games/league/rust`       |
+| Command                       | What it does                                            |
+| ----------------------------- | ------------------------------------------------------- |
+| `bun install`                 | Install the workspace                                   |
+| `bun test`                    | Tests under `packages/` and `scripts/`                  |
+| `bun run lint`                | Oxlint, including anti-slop                             |
+| `bun fmt`                     | Format                                                  |
+| `bun run format:check`        | Format check                                            |
+| `bun run typecheck`           | `bun check` on each package                             |
+| `scripts/install.sh`          | Linux and macOS setup: tools and config                 |
+| `scripts/install.ps1`         | Windows setup. Same flags as `scripts/install.sh`       |
+| `bun run dev`                 | Tauri window. Fills unset vars from the install config  |
+| `bun run dev -- --release`    | Same window. The Rust shell uses the release profile    |
+| `bun run package:windows`     | Windows NSIS setup and MSI. Needs the Windows toolchain |
+| `cargo check`                 | Rust shell, from `packages/desktop/src-tauri`           |
+| `cargo test`                  | Rust shell tests, from `packages/desktop/src-tauri`     |
+| `cargo fmt`                   | Format the shell                                        |
+| `cargo clippy -- -D warnings` | Rust lints for the shell. Warnings fail                 |
+| `cargo test`                  | League client, from `packages/games/league/rust`        |
+| `cargo clippy -- -D warnings` | League client, from `packages/games/league/rust`        |
 
 The shell needs Rust 1.99.1. Tauri 2.12 does not build on 1.83. `rust-toolchain.toml` at the repo root selects it. The Tauri CLI asks `rustc` from `packages/desktop`, and rustup only walks parent directories.
 
 Rocky Linux 9, RHEL 9, and AlmaLinux 9 ship WebKitGTK 4.0. The window links WebKitGTK 4.1. `scripts/install.sh` installs Podman and distrobox, creates a Fedora container named `caprice`, and finishes setup inside it. `config.json` records that container. `bun run dev` enters it.
 
-On Windows, `scripts/install.ps1` installs the Visual C++ build tools. Rust links with `link.exe` from that package.
+On Windows, `scripts/install.ps1` installs the Visual C++ build tools. Rust links with `link.exe` from that package. `bun run package:windows` builds the NSIS setup and the MSI. That choice is `docs/technical-directions/windows-installer.md`.
+
+`.github/workflows/check.yml` runs the test, lint, typecheck, format, and cargo rows on Ubuntu and Windows for every pull request and branch push. `.github/workflows/release.yml` runs that check, then builds the Windows packages when a `v1.2.3` tag is pushed or the workflow is started by hand. A version tag publishes the setup and the MSI on the GitHub release.
 
 Stable Bun 1.4.4 has `bun test`, `bun fmt`, and `bun check`. `bun lint` in that release is only a package script, so lint is Oxlint until a stable Bun ships the linter. When that lands, point `lint` at `bun lint` and keep the same rules.
 
@@ -43,6 +46,7 @@ Stable Bun 1.4.4 has `bun test`, `bun fmt`, and `bun check`. `bun lint` in that 
 | `packages/games/contract`    | The game plugin interface                         |
 | `packages/games/league`      | League tools, followers, and the client crate     |
 | `scripts/`                   | `install.sh`, `install.ps1`, and the dev launcher |
+| `.github/workflows`          | Tests, and the Windows release packages           |
 | `skills/`                    | Text the local model reads                        |
 | `docs/architecture.md`       | The diagram and the dependency rule               |
 | `docs/technical-directions/` | A decision later work would guess wrong without   |

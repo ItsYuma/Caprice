@@ -13,7 +13,8 @@
     "format": "bun fmt",
     "format:check": "bun fmt --check",
     "typecheck": "bun check packages/core && bun check packages/voice && bun check packages/desktop && bun check packages/games/contract && bun check packages/games/league && bun check scripts",
-    "dev": "bun scripts/launch.ts"
+    "dev": "bun scripts/launch.ts",
+    "package:windows": "bun run --cwd packages/desktop tauri build --ci --bundles nsis,msi"
   },
   "devDependencies": {
     "@oxlint/plugins": "1.78.0",
