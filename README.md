@@ -2,19 +2,54 @@
 
 > "Hey, little baby. Wake up. Your computer has a girl in it now."
 
-Annoying desktop companion inspired by Capri from _Cyberpunk: Edgerunners 2_. She talks back, and she calls a tool when she needs one.
+Caprice is an all-in-one local virtual assistant inspired by Capri from _Cyberpunk: Edgerunners 2_. She runs in the system tray, listens on a global shortcut, speaks back, calls computer tools, and reads or drives an open League of Legends client.
+
+The prompts and the four-call turn loop target small local chat models at 2B and 4B parameters. You can choose a plain-text `call <name> <input>` line or native function calls. This repository focuses on package architecture, process boundaries, and feature design rather than polished implementation quality.
+
+## Install and run
+
+On Linux and macOS, install the speech models, write `config.json`, and start the app:
 
 ```sh
 scripts/install.sh --model-url http://your-brain/v1/chat/completions --model your-model
 bun run dev
 ```
 
-On Windows, run `powershell -ExecutionPolicy Bypass -File scripts\install.ps1` with the same two flags. The Store `python.exe` alias is ignored. The script installs Python 3.12 for the current user, the Visual C++ build tools, and `bun run dev` puts `%USERPROFILE%\.cargo\bin` on `PATH`. The installer downloads Underdog Woof and Underdog Bark, creates a Python environment with numpy, and writes `config.json` under the user data directory (`~/.local/share/caprice` on Linux, `~/Library/Application Support/caprice` on macOS, `%LOCALAPPDATA%\caprice` on Windows). `bun run dev` reads that file when the variables are unset. The first launch compiles the window. `--voice mira` selects Mira. Empty or `juno` is Juno.
+On Windows, run `scripts\install.ps1` with the same flags:
 
-Rocky Linux 9, RHEL 9, and AlmaLinux 9 ship WebKitGTK 4.0. The installer creates a Fedora container named `caprice` and the window runs there. `bun run dev` enters that container.
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1 --model-url http://your-brain/v1/chat/completions --model your-model
+bun run dev
+```
 
-The window is the chamfered box, with no title bar and no transcript. It says thinking, then shows a sine wave while the reply plays. The last 20 lines stay in `localStorage` for the next launch. The screen does not show them.
+`scripts\install.ps1` ignores the Microsoft Store `python.exe` alias, installs Python 3.12 for the current user, and installs the Visual C++ build tools. `bun run dev` puts `%USERPROFILE%\.cargo\bin` on `PATH`.
 
-`CAPRICE_MODEL_URL` and `CAPRICE_MODEL` are required. Hearing needs `CAPRICE_STT_MODEL`. Empty `CAPRICE_STT_ENGINE`, or `bark`, loads Underdog Bark 3.0 Pro from that directory (`config.json`, `tokenizer.json`, `model.safetensors`) and transcribes the clip on release. `bark-stream` loads that same checkpoint and transcribes while the talk key is held. `onnx` loads an int8 ONNX directory (`encoder`, decoder, `nemo128.onnx`, `vocab.txt`). `parakeet` loads a Parakeet Unified English 0.6B GGUF and streams while the talk key is held. Spoken replies use `CAPRICE_TTS_ENGINE`. Empty or `http` also needs `CAPRICE_TTS_URL` and `CAPRICE_TTS_MODEL`. `woof` needs `CAPRICE_TTS_WOOF`. `CAPRICE_PYTHON` is the interpreter when it is set. Empty uses `python3`. Nothing in the repo picks a host, a port, or a model path. The Bark weights are CC BY-NC 4.0. Woof's credit line is `Voice by Underdog Woof`. Commercial use is outside that licence.
+Rocky Linux 9, RHEL 9, and AlmaLinux 9 ship WebKitGTK 4.0, while the window links WebKitGTK 4.1. On those distributions, `scripts/install.sh` creates a Fedora container named `caprice` and `bun run dev` enters that container.
 
-How the repo is put together: `AGENTS.md` and `docs/architecture.md`. Why each model lives where it does: `docs/technical-directions/`. Who she is allowed to be: `CAPRI.md`. What is next: `MILESTONES.md`.
+Both install scripts download Underdog Woof and Underdog Bark, create a Python environment with `numpy`, and write `config.json` in your data directory. That directory is `~/.local/share/caprice` on Linux, `~/Library/Application Support/caprice` on macOS, and `%LOCALAPPDATA%\caprice` on Windows. `bun run dev` loads unset environment variables from `config.json`. The first launch compiles the Rust shell. Pass `--voice mira` to select Mira. An empty `--voice` or `juno` selects Juno.
+
+## Talk and play
+
+Caprice stays out of your work area and puts an icon in the system tray. Hold Alt+Space or Ctrl+Space from any app to record, then release to send. Press Escape or use the tray menu to stop the current turn. The app keeps the last 20 lines in `localStorage` across launches and shows no transcript on screen.
+
+When League of Legends is open on the same machine, Caprice reads `/liveclientdata/allgamedata` and comments on kills, deaths, objectives, and match results while you are idle. You can also speak lobby commands to queue, cancel, accept a ready check, ban, or pick a champion.
+
+## Configuration
+
+Caprice hardcodes no host, port, or model path. Set `CAPRICE_MODEL_URL` and `CAPRICE_MODEL` before launch, or save them with the install script. Configure these environment variables to choose your chat and speech backends:
+
+- `CAPRICE_MODEL_URL` and `CAPRICE_MODEL` set the chat completions URL and the model name. `CAPRICE_MODEL_PROTOCOL` selects `text` by default for the single-line `call` convention, or `native` for registered function tools.
+- `CAPRICE_STT_ENGINE` and `CAPRICE_STT_MODEL` select the speech-to-text engine and weights. An empty engine or `bark` loads Underdog Bark 3.0 Pro from `config.json`, `tokenizer.json`, and `model.safetensors`, then transcribes on release. `bark-stream` streams that checkpoint while you hold the talk chord. `onnx` loads an int8 ONNX directory with an `encoder` file, a decoder file, `nemo128.onnx`, and `vocab.txt`. `parakeet` streams a Parakeet Unified English 0.6B GGUF while you hold the chord.
+- `CAPRICE_TTS_ENGINE` selects spoken reply synthesis. An empty engine or `http` posts to `CAPRICE_TTS_URL` with `CAPRICE_TTS_MODEL`. `woof` starts a resident Python worker from `CAPRICE_TTS_WOOF` with `CAPRICE_PYTHON`, or `python3` when `CAPRICE_PYTHON` is empty.
+
+Underdog Bark weights use the CC BY-NC 4.0 license. Commercial use is outside that license. Underdog Woof carries the credit line `Voice by Underdog Woof`.
+
+## Documentation
+
+Read the project documents for rules, architecture, and roadmap details:
+
+- [Workspace rules, commands, and environment variables](AGENTS.md)
+- [Package boundaries and turn architecture](docs/architecture.md)
+- [Technical direction notes](docs/technical-directions/)
+- [Character voice and boundaries](CAPRI.md)
+- [Milestone order](MILESTONES.md)
