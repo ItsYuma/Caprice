@@ -195,27 +195,18 @@ async function run(
   args: readonly string[],
   cwd: string,
 ): Promise<void> {
-  const code = await spawn(command, args, cwd, "inherit");
+  const child = Bun.spawn([command, ...args], {
+    cwd,
+    stdin: "inherit",
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+
+  const code = await child.exited;
 
   if (code !== 0) {
     throw new Error(`${command} ${args[0] ?? ""} failed`);
   }
-}
-
-async function spawn(
-  command: string,
-  args: readonly string[],
-  cwd: string,
-  output: "inherit" | "pipe",
-): Promise<number> {
-  const child = Bun.spawn([command, ...args], {
-    cwd,
-    stdin: "inherit",
-    stdout: output,
-    stderr: output,
-  });
-
-  return child.exited;
 }
 
 function currentEnv(): ConfigEnv {

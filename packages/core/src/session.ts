@@ -49,17 +49,26 @@ export type Session = {
   cancel: () => void;
 };
 
-type IdleTurn = {
-  status: "idle";
+type TurnState =
+  | { readonly status: "idle" }
+  | {
+      readonly status: "running";
+      readonly generation: number;
+      readonly controller: AbortController;
+    }
+  | {
+      readonly status: "cancelling";
+      readonly generation: number;
+      readonly controller: AbortController;
+    };
+
+type StartedTurn = {
+  readonly status: "started";
+  readonly generation: number;
+  readonly signal: AbortSignal;
 };
 
-type ActiveTurn = {
-  status: "running" | "cancelling";
-  generation: number;
-  controller: AbortController;
-};
-
-type TurnState = IdleTurn | ActiveTurn;
+type BeginTurn = StartedTurn | { readonly status: "busy" };
 
 export function openSession(
   persona: string,
@@ -78,12 +87,103 @@ export function openSession(
 
   trimTranscript(events);
 
-  function current(mine: number): boolean {
-    return turn.status !== "idle" && turn.generation === mine;
+  function beginTurn(): BeginTurn {
+    switch (turn.status) {
+      case "idle": {
+        generation += 1;
+        const controller = new AbortController();
+
+        turn = {
+          status: "running",
+          generation,
+          controller,
+        };
+
+        return {
+          status: "started",
+          generation,
+          signal: controller.signal,
+        };
+      }
+
+      case "running":
+      case "cancelling":
+        return { status: "busy" };
+      default:
+        return assertNever(turn);
+    }
   }
 
-  function running(mine: number): boolean {
-    return turn.status === "running" && turn.generation === mine;
+  function cancelTurn(): void {
+    switch (turn.status) {
+      case "idle":
+      case "cancelling":
+        return;
+      case "running":
+        turn.controller.abort();
+        turn = {
+          status: "cancelling",
+          generation: turn.generation,
+          controller: turn.controller,
+        };
+
+        return;
+      default:
+        return assertNever(turn);
+    }
+  }
+
+  function finishTurn(mine: number): void {
+    switch (turn.status) {
+      case "idle":
+        return;
+      case "running":
+      case "cancelling":
+        if (turn.generation !== mine) {
+          return;
+        }
+
+        turn = { status: "idle" };
+
+        return;
+      default:
+        return assertNever(turn);
+    }
+  }
+
+  function stillRunning(mine: number): boolean {
+    switch (turn.status) {
+      case "running":
+        return turn.generation === mine;
+      case "idle":
+      case "cancelling":
+        return false;
+      default:
+        return assertNever(turn);
+    }
+  }
+
+  async function runTurn(
+    work: (
+      signal: AbortSignal,
+      mine: number,
+    ) => Promise<Result<AssistantEvent>>,
+  ): Promise<Result<AssistantEvent>> {
+    const started = beginTurn();
+
+    switch (started.status) {
+      case "busy":
+        return fail("still working");
+      case "started":
+        try {
+          return await work(started.signal, started.generation);
+        } finally {
+          finishTurn(started.generation);
+        }
+
+      default:
+        return assertNever(started);
+    }
   }
 
   function record(call: ModelCall, succeeded: boolean, text: string): void {
@@ -108,49 +208,30 @@ export function openSession(
   }
 
   return {
-    events: () => copyEvents(events),
+    events: () => [...events],
     tools: () => offered.slice(),
     cancel() {
-      if (turn.status !== "running") {
-        return;
-      }
-
-      turn.controller.abort();
-      turn = {
-        status: "cancelling",
-        generation: turn.generation,
-        controller: turn.controller,
-      };
+      cancelTurn();
     },
-    async notice(hostText: string) {
-      if (turn.status !== "idle") {
-        return fail("still working");
-      }
+    notice(hostText: string) {
+      return runTurn(async (signal, mine) => {
+        const request = clipText(hostText, threadSizeLimit);
+        const seen = [...events];
 
-      generation += 1;
-      const mine = generation;
-      const controller = new AbortController();
+        seen.push({ kind: "user", text: request });
 
-      turn = { status: "running", generation: mine, controller };
-
-      const request = clipText(hostText, threadSizeLimit);
-      const seen = copyEvents(events);
-
-      seen.push({ kind: "user", text: request });
-
-      try {
         const reply = await runLoop({
           mode: "refused",
           persona,
           request,
-          signal: controller.signal,
+          signal,
           model,
           tools: offered,
           events: () => seen,
           record: ignore,
         });
 
-        if (!running(mine)) {
+        if (!stillRunning(mine)) {
           return fail("cancelled");
         }
 
@@ -159,32 +240,18 @@ export function openSession(
         }
 
         return ok({ kind: "assistant", text: reply.value });
-      } finally {
-        if (current(mine)) {
-          turn = { status: "idle" };
-        }
-      }
+      });
     },
-    async direct(hostText: string, cue: string, fallback: string) {
-      if (turn.status !== "idle") {
-        return fail("still working");
-      }
+    direct(hostText: string, cue: string, fallback: string) {
+      return runTurn(async (signal, mine) => {
+        const request = clipText(hostText, threadSizeLimit);
+        const aside = clipText(cue, threadSizeLimit);
+        const spare = clipText(fallback, threadSizeLimit);
 
-      generation += 1;
-      const mine = generation;
-      const controller = new AbortController();
+        events.push({ kind: "user", text: request });
+        trimTranscript(events);
 
-      turn = { status: "running", generation: mine, controller };
-
-      const request = clipText(hostText, threadSizeLimit);
-      const aside = clipText(cue, threadSizeLimit);
-      const spare = clipText(fallback, threadSizeLimit);
-
-      events.push({ kind: "user", text: request });
-      trimTranscript(events);
-
-      try {
-        const seen = copyEvents(events);
+        const seen = [...events];
 
         if (aside.length > 0) {
           seen.push({ kind: "user", text: aside });
@@ -194,14 +261,14 @@ export function openSession(
           mode: "refused",
           persona,
           request,
-          signal: controller.signal,
+          signal,
           model,
           tools: offered,
           events: () => seen,
           record: ignore,
         });
 
-        if (!running(mine)) {
+        if (!stillRunning(mine)) {
           return fail("cancelled");
         }
 
@@ -215,10 +282,6 @@ export function openSession(
           trimTranscript(events);
 
           return ok(assistant);
-        }
-
-        if (!running(mine)) {
-          return fail("cancelled");
         }
 
         if (spare.length === 0) {
@@ -238,41 +301,27 @@ export function openSession(
         trimTranscript(events);
 
         return ok(assistant);
-      } finally {
-        if (current(mine)) {
-          turn = { status: "idle" };
-        }
-      }
+      });
     },
-    async say(hostText: string) {
-      if (turn.status !== "idle") {
-        return fail("still working");
-      }
+    say(hostText: string) {
+      return runTurn(async (signal, mine) => {
+        const request = clipText(hostText, threadSizeLimit);
 
-      generation += 1;
-      const mine = generation;
-      const controller = new AbortController();
+        events.push({ kind: "user", text: request });
+        trimTranscript(events);
 
-      turn = { status: "running", generation: mine, controller };
-
-      const request = clipText(hostText, threadSizeLimit);
-
-      events.push({ kind: "user", text: request });
-      trimTranscript(events);
-
-      try {
         const reply = await runLoop({
           mode: "say",
           persona,
           request,
-          signal: controller.signal,
+          signal,
           model,
           tools: offered,
           events: () => events,
           record,
         });
 
-        if (!running(mine)) {
+        if (!stillRunning(mine)) {
           return fail("cancelled");
         }
 
@@ -289,11 +338,7 @@ export function openSession(
         trimTranscript(events);
 
         return ok(assistant);
-      } finally {
-        if (current(mine)) {
-          turn = { status: "idle" };
-        }
-      }
+      });
     },
   };
 }
@@ -309,12 +354,6 @@ export function stubModel(): Model {
   };
 }
 
-function copyEvents(events: readonly TranscriptEvent[]): TranscriptEvent[] {
-  const copy: TranscriptEvent[] = [];
-
-  for (const event of events) {
-    copy.push(event);
-  }
-
-  return copy;
+function assertNever(value: never): never {
+  throw new Error("unexpected state", { cause: value });
 }

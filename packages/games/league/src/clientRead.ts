@@ -1,3 +1,19 @@
+import {
+  compactName,
+  isJsonArray,
+  parseJson,
+  isPlainObject,
+  isString,
+  parseJsonRecord,
+  readArray,
+  readBoolean,
+  readNumber,
+  readObject,
+  readString,
+  type JsonRecord,
+  type JsonValue,
+} from "./json.ts";
+
 export type Champion = {
   id: number;
   name: string;
@@ -24,13 +40,6 @@ export type ReadyCheck = {
   response: string;
 };
 
-type JsonRecord = {
-  readonly [key: string]: JsonValue;
-};
-
-type JsonValue =
-  string | number | boolean | null | JsonRecord | readonly JsonValue[];
-
 export function parsePhase(body: string): string | undefined {
   const text = body.trim();
 
@@ -38,21 +47,17 @@ export function parsePhase(body: string): string | undefined {
     return undefined;
   }
 
-  try {
-    const parsed: unknown = JSON.parse(text);
+  const parsed = parseJson(text);
 
-    if (isString(parsed)) {
-      return phaseWord(parsed.trim());
-    }
-  } catch {
-    return phaseWord(text);
+  if (isString(parsed)) {
+    return phaseWord(parsed.trim());
   }
 
   return phaseWord(text);
 }
 
 export function parseReadyCheck(body: string): ReadyCheck | undefined {
-  const record = parseRecord(body);
+  const record = parseJsonRecord(body);
 
   if (record === undefined) {
     return undefined;
@@ -71,13 +76,7 @@ export function parseReadyCheck(body: string): ReadyCheck | undefined {
 }
 
 export function parseChampions(body: string): readonly Champion[] {
-  let parsed: unknown;
-
-  try {
-    parsed = JSON.parse(body);
-  } catch {
-    return [];
-  }
+  const parsed = parseJson(body);
 
   if (!isJsonArray(parsed)) {
     return [];
@@ -100,7 +99,7 @@ export function findChampion(
   champions: readonly Champion[],
   query: string,
 ): Champion | undefined {
-  const wanted = compact(query);
+  const wanted = compactName(query);
 
   if (wanted.length === 0) {
     return undefined;
@@ -108,8 +107,8 @@ export function findChampion(
 
   for (const champion of champions) {
     if (
-      compact(champion.name) === wanted ||
-      compact(champion.alias) === wanted
+      compactName(champion.name) === wanted ||
+      compactName(champion.alias) === wanted
     ) {
       return champion;
     }
@@ -122,8 +121,8 @@ export function findChampion(
   let found: Champion | undefined;
 
   for (const champion of champions) {
-    const name = compact(champion.name);
-    const alias = compact(champion.alias);
+    const name = compactName(champion.name);
+    const alias = compactName(champion.alias);
     const named = name.startsWith(wanted);
     const aliased = alias.length > 0 && alias.startsWith(wanted);
 
@@ -142,7 +141,7 @@ export function findChampion(
 }
 
 export function parseChampSelect(body: string): ChampSelect | undefined {
-  const record = parseRecord(body);
+  const record = parseJsonRecord(body);
 
   if (record === undefined) {
     return undefined;
@@ -201,7 +200,7 @@ export function actionKindPresent(
 }
 
 function readChampion(value: JsonValue): Champion | undefined {
-  if (!isJsonRecord(value)) {
+  if (!isPlainObject(value)) {
     return undefined;
   }
 
@@ -285,22 +284,6 @@ function readAction(value: JsonRecord): ChampAction | undefined {
   };
 }
 
-function parseRecord(body: string): JsonRecord | undefined {
-  let parsed: unknown;
-
-  try {
-    parsed = JSON.parse(body);
-  } catch {
-    return undefined;
-  }
-
-  if (!isPlainObject(parsed)) {
-    return undefined;
-  }
-
-  return parsed;
-}
-
 function phaseWord(text: string): string | undefined {
   if (text.length === 0) {
     return undefined;
@@ -316,95 +299,4 @@ function phaseWord(text: string): string | undefined {
   }
 
   return text;
-}
-
-function compact(text: string): string {
-  let word = "";
-
-  for (const part of text.toLowerCase().split(/[^a-z0-9]+/)) {
-    if (part.length === 0 || part === "and") {
-      continue;
-    }
-
-    word += part;
-  }
-
-  return word;
-}
-
-function readArray(value: JsonRecord, key: string): readonly JsonValue[] {
-  for (const [name, field] of Object.entries(value)) {
-    if (name === key && isJsonArray(field)) {
-      return field;
-    }
-  }
-
-  return [];
-}
-
-function readObject(value: JsonRecord, key: string): JsonRecord | undefined {
-  for (const [name, field] of Object.entries(value)) {
-    if (name === key && isPlainObject(field)) {
-      return field;
-    }
-  }
-
-  return undefined;
-}
-
-function readString(value: JsonRecord, key: string): string | undefined {
-  for (const [name, field] of Object.entries(value)) {
-    if (name === key && isString(field)) {
-      return field;
-    }
-  }
-
-  return undefined;
-}
-
-function readNumber(value: JsonRecord, key: string): number | undefined {
-  for (const [name, field] of Object.entries(value)) {
-    if (name === key && isNumber(field)) {
-      return field;
-    }
-  }
-
-  return undefined;
-}
-
-function readBoolean(value: JsonRecord, key: string): boolean | undefined {
-  for (const [name, field] of Object.entries(value)) {
-    if (name === key && isBoolean(field)) {
-      return field;
-    }
-  }
-
-  return undefined;
-}
-
-function isJsonRecord(value: JsonValue): value is JsonRecord {
-  return Object.prototype.toString.call(value) === "[object Object]";
-}
-
-function isPlainObject(value: unknown): value is JsonRecord {
-  return Object.prototype.toString.call(value) === "[object Object]";
-}
-
-function isJsonArray(value: unknown): value is readonly JsonValue[] {
-  return Array.isArray(value);
-}
-
-function isString(value: unknown): value is string {
-  return Object.prototype.toString.call(value) === "[object String]";
-}
-
-function isBoolean(value: unknown): value is boolean {
-  return Object.prototype.toString.call(value) === "[object Boolean]";
-}
-
-function isNumber(value: unknown): value is number {
-  return (
-    Object.prototype.toString.call(value) === "[object Number]" &&
-    Number.isFinite(value)
-  );
 }

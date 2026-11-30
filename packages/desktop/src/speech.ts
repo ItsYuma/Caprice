@@ -6,6 +6,7 @@ import {
   type Speaker,
 } from "@caprice/voice";
 
+import { isError, isMessage } from "./json.ts";
 import { talkChordLabel } from "./talk.ts";
 
 export const modelUnavailable = "speech model is unavailable in this window";
@@ -272,23 +273,47 @@ function shellCapture(commands: SpeechCommands): Capture {
 
 const voiceUnnoted = (_ms: number) => {};
 
+type SpeakerState =
+  | { readonly status: "idle" }
+  | { readonly status: "cancelling"; readonly pending: Promise<void> };
+
 function audioSpeaker(
   load: (text: string, signal: AbortSignal) => Promise<Uint8Array>,
   play: (bytes: Uint8Array, signal: AbortSignal) => Promise<void>,
   ready: (ms: number) => void,
   cancelSynthesis: () => Promise<void>,
 ): Speaker {
-  let cleanup: Promise<void> = Promise.resolve();
+  let speakerState: SpeakerState = { status: "idle" };
 
-  const startCancel = () => {
-    cleanup = quiet(cancelSynthesis);
+  const beginCancel = () => {
+    const pending = quiet(cancelSynthesis);
 
-    return cleanup;
+    speakerState = { status: "cancelling", pending };
+
+    void pending.then(() => {
+      if (
+        speakerState.status === "cancelling" &&
+        speakerState.pending === pending
+      ) {
+        speakerState = { status: "idle" };
+      }
+    });
+  };
+
+  const cancelled = (): Promise<void> => {
+    switch (speakerState.status) {
+      case "idle":
+        return Promise.resolve();
+      case "cancelling":
+        return speakerState.pending;
+      default:
+        return assertNever(speakerState);
+    }
   };
 
   return {
     async speak(text, signal) {
-      await cleanup;
+      await cancelled();
 
       if (signal.aborted) {
         throw new Error("cancelled");
@@ -303,7 +328,7 @@ function audioSpeaker(
       }
 
       const onAbort = () => {
-        startCancel();
+        beginCancel();
       };
 
       signal.addEventListener("abort", onAbort, { once: true });
@@ -315,7 +340,7 @@ function audioSpeaker(
         ready(Math.max(0, performance.now() - started));
 
         if (signal.aborted) {
-          await cleanup;
+          await cancelled();
 
           throw new Error("cancelled");
         }
@@ -327,13 +352,13 @@ function audioSpeaker(
         await play(bytes, signal);
 
         if (signal.aborted) {
-          await cleanup;
+          await cancelled();
 
           throw new Error("cancelled");
         }
       } catch (cause) {
         if (signal.aborted) {
-          await cleanup;
+          await cancelled();
 
           throw new Error("cancelled");
         }
@@ -400,17 +425,20 @@ function abandonOnAbort<T>(
   }
 
   return new Promise((resolve, reject) => {
-    let settled = false;
+    let settle: SettleState = "pending";
 
     const stop = () => {
-      if (settled) {
-        return false;
+      switch (settle) {
+        case "settled":
+          return false;
+        case "pending":
+          settle = "settled";
+          signal.removeEventListener("abort", onAbort);
+
+          return true;
+        default:
+          return assertNever(settle);
       }
-
-      settled = true;
-      signal.removeEventListener("abort", onAbort);
-
-      return true;
     };
 
     const onAbort = () => {
@@ -462,6 +490,8 @@ function abandonOnAbort<T>(
   });
 }
 
+type SettleState = "pending" | "settled";
+
 function quiet(run: () => Promise<void>): Promise<void> {
   try {
     return run().then(
@@ -489,18 +519,14 @@ function isWholeMilliseconds(text: string): boolean {
   return Number.isSafeInteger(value) && value > 0;
 }
 
+function assertNever(state: never): never {
+  throw new Error(`unexpected speech state ${String(state)}`);
+}
+
 function spokenBody(model: string, input: string, voice: string): SpokenBody {
   if (voice.length === 0) {
     return { model, input };
   }
 
   return { model, input, voice };
-}
-
-function isError(value: unknown): value is Error {
-  return value instanceof Error;
-}
-
-function isMessage(value: unknown): value is string {
-  return Object.prototype.toString.call(value) === "[object String]";
 }

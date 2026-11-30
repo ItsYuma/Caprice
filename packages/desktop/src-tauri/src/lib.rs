@@ -6,7 +6,16 @@ mod speech;
 mod talk_keys;
 mod tray;
 
+use std::sync::{Mutex, MutexGuard};
+
 use tauri::Manager;
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
 
 #[cfg(test)]
 #[path = "lib_test.rs"]

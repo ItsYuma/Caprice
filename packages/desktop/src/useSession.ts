@@ -14,15 +14,20 @@ import skill from "../../../skills/capri/SKILL.md?raw";
 import hostSkill from "../../../skills/host/SKILL.md?raw";
 
 import { openCaprice, type CapriceDeps } from "./compose.ts";
-import { readDetectedIds, readEnabledGames } from "./gameFlags.ts";
+import {
+  hasEnabledGames,
+  readDetectedIds,
+  readEnabledGamesFromValue,
+} from "./gameFlags.ts";
 import { listenAndSay, type TurnPace } from "./host.ts";
 import type { Integration } from "./integration.ts";
-import { openMatchRemarks } from "./matchRemarks.ts";
+import { openMatchRemarks, type MatchRemarks } from "./matchRemarks.ts";
 import { paceListener, type PaceName, type PaceNote } from "./pace.ts";
 import { stopPlayback } from "./playback.ts";
 import { playing, type Playing } from "./playing.ts";
-import { bindShellTalk } from "./shellTalk.ts";
+import { isError, isString } from "./json.ts";
 import { postModel } from "./postChat.ts";
+import { bindShellTalk } from "./shellTalk.ts";
 import {
   bindCancel,
   bindTalk,
@@ -41,12 +46,31 @@ export type CapriceSession = {
   step: PaceName | "";
 };
 
-type StartupName = "loading" | "ready" | "misconfigured";
+type AppSessionState =
+  | { readonly status: "loading" }
+  | { readonly status: "misconfigured"; readonly message: string }
+  | {
+      readonly status: "ready";
+      readonly session: Session;
+      readonly games: Playing;
+      readonly followers: AbortController;
+      readonly remarks: MatchRemarks;
+      readonly closeMcp: () => Promise<void>;
+    };
+
+type TurnSlotState =
+  | { readonly status: "idle" }
+  | { readonly status: "active"; readonly controller: AbortController };
+
+type LifecycleState = "mounted" | "disposed";
+
+type ShellStops = {
+  stopTalk: () => void;
+  stopSettings: () => void;
+};
 
 export function useSession(): CapriceSession {
   const voice = useVoice();
-  const session = useRef<Session | undefined>(undefined);
-  const startup = useRef<StartupName>("loading");
   const [problem, setProblem] = useState("loading");
   const [hold, setHold] = useState<TalkHold | undefined>(undefined);
   const [talkPhase, setTalkPhase] = useState<TalkPhase>("idle");
@@ -67,7 +91,12 @@ export function useSession(): CapriceSession {
   };
 
   useEffect(() => {
-    let alive = true;
+    let life: LifecycleState = "mounted";
+    let startup: AppSessionState = { status: "loading" };
+    let phase: TalkPhase = "idle";
+    let turn: TurnSlotState = { status: "idle" };
+    let ticket = 0;
+
     const listener = paceListener(voice.listener, note, readClock);
 
     const pace: TurnPace = {
@@ -76,48 +105,43 @@ export function useSession(): CapriceSession {
       watchVoice: voice.watchVoice,
     };
 
-    let turnAbort: AbortController | undefined;
-    let phaseNow: TalkPhase = "idle";
-    const watch = new AbortController();
-    let followers = new AbortController();
-
-    let games = playing({
-      inShell: voice.inShell,
-      enabled: [],
-      detected: [],
-    });
-
-    let generation = 0;
-
-    watch.signal.addEventListener("abort", () => {
-      followers.abort();
-    });
-
     const host = {
-      session: () => session.current,
+      session: () => (startup.status === "ready" ? startup.session : undefined),
       speaker: voice.speaker,
-      idle: () => phaseNow === "idle",
+      idle: () => phase === "idle",
     };
 
-    let remarks = openMatchRemarks(host, followers.signal);
+    const interrupt = () => {
+      if (startup.status !== "ready") {
+        return;
+      }
+
+      startup.remarks.stop();
+      startup.session.cancel();
+    };
 
     const stopTurn = () => {
-      remarks.stop();
-      session.current?.cancel();
+      interrupt();
       listener.cancel();
-      turnAbort?.abort();
+
+      if (turn.status === "active") {
+        turn.controller.abort();
+        turn = { status: "idle" };
+      }
+
       stopPlayback();
     };
 
     const next = holdToTalk(
       listener,
       async () => {
-        const current = session.current;
+        const current =
+          startup.status === "ready" ? startup.session : undefined;
 
         setStep("");
 
         if (current === undefined) {
-          if (startup.current === "loading") {
+          if (startup.status === "loading") {
             setProblem("loading");
           }
 
@@ -125,7 +149,8 @@ export function useSession(): CapriceSession {
         }
 
         const controller = new AbortController();
-        turnAbort = controller;
+
+        turn = { status: "active", controller };
 
         const heard = await tryCatch(
           listenAndSay(
@@ -138,7 +163,8 @@ export function useSession(): CapriceSession {
               note: note.current,
             },
             async (text) => {
-              const hear = games.hear;
+              const hear =
+                startup.status === "ready" ? startup.games.hear : undefined;
 
               if (hear === undefined) {
                 return undefined;
@@ -150,13 +176,13 @@ export function useSession(): CapriceSession {
           "the model request failed",
         );
 
-        if (turnAbort === controller) {
-          turnAbort = undefined;
+        if (turn.status === "active" && turn.controller === controller) {
+          turn = { status: "idle" };
         }
 
         const saved = remember(current);
 
-        if (!alive) {
+        if (life === "disposed") {
           return;
         }
 
@@ -186,23 +212,21 @@ export function useSession(): CapriceSession {
 
         setProblem("");
       },
-      (phase) => {
-        phaseNow = phase;
-        setTalkPhase(phase);
+      (nextPhase) => {
+        phase = nextPhase;
+        setTalkPhase(nextPhase);
       },
     );
 
-    const hold: TalkHold = {
+    const talk: TalkHold = {
       phase: () => next.phase(),
       press() {
-        remarks.stop();
-        session.current?.cancel();
+        interrupt();
         next.press();
       },
       pressNow() {
         if (next.phase() === "idle" || next.phase() === "armed") {
-          remarks.stop();
-          session.current?.cancel();
+          interrupt();
         }
 
         next.pressNow();
@@ -212,14 +236,17 @@ export function useSession(): CapriceSession {
       },
     };
 
-    setHold(hold);
+    setHold(talk);
 
-    let stopShell = () => {};
+    const shell: ShellStops = {
+      stopTalk() {},
+      stopSettings() {},
+    };
 
     if (voice.inShell) {
       void tryCatch(
         bindShellTalk(
-          hold,
+          talk,
           stopTurn,
           async (name, run) => {
             const unlisten = await listen(name, () => {
@@ -231,69 +258,83 @@ export function useSession(): CapriceSession {
           (accelerator) => invoke<void>("talk_arm", { accelerator }),
           (accelerator) => invoke<void>("talk_disarm", { accelerator }),
         ).then((stop) => {
-          if (!alive) {
+          if (life === "disposed") {
             stop();
 
             return;
           }
 
-          stopShell = stop;
+          shell.stopTalk = stop;
         }),
         "the talk key is taken",
       );
     }
 
-    const unbind = bindTalk(hold, window);
+    const unbind = bindTalk(talk, window);
 
     const unbindCancel = bindCancel(window, stopTurn);
 
     const publish = async (loaded: Playing) => {
-      const mine = generation + 1;
-      generation = mine;
+      const mine = ticket + 1;
+
+      ticket = mine;
 
       const remembered =
-        session.current === undefined
-          ? rememberedEvents()
-          : session.current.events().slice();
+        startup.status === "ready"
+          ? startup.session.events().slice()
+          : rememberedEvents();
 
       try {
         const opened = await openCaprice(
           browserDeps(remembered, voice.inShell, loaded.integrations),
         );
 
-        if (!alive || mine !== generation) {
+        if (life === "disposed" || mine !== ticket) {
           if (opened.status === "ready") {
             opened.session.cancel();
+            void quietClose(opened.close);
           }
 
           return;
         }
 
         if (opened.status === "misconfigured") {
-          startup.current = "misconfigured";
-          setProblem(opened.message);
+          noteFailure(opened.message);
 
           return;
         }
 
-        const previous = session.current;
-        games = loaded;
-        followers.abort();
-        followers = new AbortController();
-        remarks = openMatchRemarks(host, followers.signal);
-        startup.current = "ready";
-        session.current = opened.session;
-        previous?.cancel();
+        const previous = startup;
+        const followers = new AbortController();
+        const remarks = openMatchRemarks(host, followers.signal);
+
+        startup = {
+          status: "ready",
+          session: opened.session,
+          closeMcp: opened.close,
+          games: loaded,
+          followers,
+          remarks,
+        };
+
+        retire(previous);
         setProblem("");
         remarks.follow(loaded.remarks);
       } catch (caught) {
-        if (!alive || mine !== generation) {
+        if (life === "disposed" || mine !== ticket) {
           return;
         }
 
-        startup.current = "misconfigured";
-        setProblem(caughtMessage(caught));
+        noteFailure(caughtMessage(caught));
       }
+    };
+
+    const noteFailure = (message: string) => {
+      if (startup.status !== "ready") {
+        startup = { status: "misconfigured", message };
+      }
+
+      setProblem(message);
     };
 
     const loadPlaying = async () => {
@@ -310,12 +351,12 @@ export function useSession(): CapriceSession {
           return;
         }
 
-        const [detectedRaw, enabledRaw] = await Promise.all([
+        const [detectedRaw, enabled] = await Promise.all([
           invokeText("games_detected"),
-          invokeText("settings_get"),
+          enabledGames(),
         ]);
 
-        if (!alive) {
+        if (life === "disposed") {
           return;
         }
 
@@ -323,48 +364,52 @@ export function useSession(): CapriceSession {
           playing({
             inShell: true,
             detected: readDetectedIds(detectedRaw),
-            enabled: readEnabledGames(enabledRaw),
+            enabled,
           }),
         );
       } catch (caught) {
-        if (!alive) {
+        if (life === "disposed") {
           return;
         }
 
-        startup.current = "misconfigured";
-        setProblem(caughtMessage(caught));
+        noteFailure(caughtMessage(caught));
       }
     };
 
     void loadPlaying();
-
-    let stopSettings = () => {};
 
     if (voice.inShell) {
       void tryCatch(
         listen("caprice-settings", () => {
           void loadPlaying();
         }).then((unlisten) => {
-          if (!alive) {
+          if (life === "disposed") {
             unlisten();
 
             return;
           }
 
-          stopSettings = unlisten;
+          shell.stopSettings = unlisten;
         }),
         "settings did not load",
       );
     }
 
     return () => {
-      alive = false;
-      watch.abort();
-      stopSettings();
-      stopShell();
+      life = "disposed";
+      shell.stopSettings();
+      shell.stopTalk();
       unbind();
       unbindCancel();
-      stopTurn();
+      listener.cancel();
+
+      if (turn.status === "active") {
+        turn.controller.abort();
+        turn = { status: "idle" };
+      }
+
+      stopPlayback();
+      retire(startup);
     };
   }, [voice]);
 
@@ -377,16 +422,23 @@ export function useSession(): CapriceSession {
   };
 }
 
+function retire(startup: AppSessionState): void {
+  if (startup.status !== "ready") {
+    return;
+  }
+
+  startup.followers.abort();
+  startup.remarks.stop();
+  startup.session.cancel();
+  void quietClose(startup.closeMcp);
+}
+
 function caughtMessage(cause: unknown): string {
   if (isError(cause) && cause.message.length > 0) {
     return cause.message;
   }
 
   return "the model is not configured";
-}
-
-function isError(value: unknown): value is Error {
-  return value instanceof Error;
 }
 
 async function invokeText(command: string): Promise<string> {
@@ -397,6 +449,36 @@ async function invokeText(command: string): Promise<string> {
   }
 
   return result.value;
+}
+
+async function enabledGames(): Promise<readonly string[]> {
+  const loaded = await tryCatch(
+    invoke("settings_get"),
+    "settings could not be read",
+  );
+
+  if (!loaded.ok) {
+    return [];
+  }
+
+  const value = loaded.value;
+
+  if (hasEnabledGames(value) || isString(value)) {
+    return readEnabledGamesFromValue(value);
+  }
+
+  return [];
+}
+
+function quietClose(close: () => Promise<void>): Promise<void> {
+  try {
+    return close().then(
+      () => undefined,
+      () => undefined,
+    );
+  } catch {
+    return Promise.resolve();
+  }
 }
 
 function readClock(): number {

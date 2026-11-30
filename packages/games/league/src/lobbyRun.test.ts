@@ -8,6 +8,7 @@ import {
   runLobby,
   type LobbyCall,
   type LobbyMemory,
+  type LobbyPlan,
 } from "./lobbyRun.ts";
 
 const summary = JSON.stringify([
@@ -31,8 +32,11 @@ test("search starts in a lobby and a missing lobby is said once", async () => {
   });
 
   expect(started.fact).toEqual({ kind: "queued", already: false });
-  expect(started.memory.plan?.queued).toBe(true);
-  expect(started.memory.plan?.ban).toBe("zed");
+  expect(planOf(started.memory)?.queue).toBe("done");
+  expect(planOf(started.memory)?.ban).toEqual({
+    status: "pending",
+    target: "zed",
+  });
   expect(seen).toContain("POST /lol-lobby/v2/lobby/matchmaking/search");
 
   const blocked = await runLobby(asked, async (request) => {
@@ -44,8 +48,11 @@ test("search starts in a lobby and a missing lobby is said once", async () => {
   });
 
   expect(blocked.fact).toEqual({ kind: "no-lobby" });
-  expect(blocked.memory.plan?.queue).toBe(false);
-  expect(blocked.memory.plan?.ban).toBe("zed");
+  expect(planOf(blocked.memory)?.queue).toBe("off");
+  expect(planOf(blocked.memory)?.ban).toEqual({
+    status: "pending",
+    target: "zed",
+  });
 });
 
 test("accept posts when the ready check is up", async () => {
@@ -102,7 +109,7 @@ test("a ban locks on the open action and falls back to complete", async () => {
     ),
   ).toBe(true);
   expect(seen.some((item) => item.startsWith("POST"))).toBe(true);
-  expect(stepped.memory.plan).toBeUndefined();
+  expect(planOf(stepped.memory)).toBeUndefined();
 });
 
 test("planning and a blind pick do not invent a ban", async () => {
@@ -119,7 +126,7 @@ test("planning and a blind pick do not invent a ban", async () => {
   });
 
   expect(planning.fact).toBeUndefined();
-  expect(planning.memory.plan?.banDone).toBe(false);
+  expect(planOf(planning.memory)?.ban.status).toBe("pending");
 
   const blind = await runLobby(
     memoryFor("ban zed and pick ahri"),
@@ -152,7 +159,10 @@ test("planning and a blind pick do not invent a ban", async () => {
   );
 
   expect(blind.fact).toEqual({ kind: "ban-skipped" });
-  expect(blind.memory.plan?.pick).toBe("ahri");
+  expect(planOf(blind.memory)?.pick).toEqual({
+    status: "pending",
+    target: "ahri",
+  });
 
   const picked = await runLobby(blind.memory, async (request) => {
     if (request.startsWith("GET /lol-gameflow")) {
@@ -202,7 +212,7 @@ test("an unknown champion is dropped and a down client clears after the misses",
   });
 
   expect(unknown.fact).toEqual({ kind: "ban-unknown", query: "blorbo" });
-  expect(unknown.memory.plan).toBeUndefined();
+  expect(planOf(unknown.memory)).toBeUndefined();
 
   let memory = memoryFor("pick ahri");
 
@@ -217,13 +227,18 @@ test("an unknown champion is dropped and a down client clears after the misses",
       expect(stepped.fact).toBeUndefined();
     }
 
-    expect(memory.plan?.pick).toBe("ahri");
+    if (memory.status !== "active") {
+      throw new Error("idle");
+    }
+
+    expect(memory.health).toEqual({ status: "degraded", misses: miss + 1 });
+    expect(memory.plan.pick).toEqual({ status: "pending", target: "ahri" });
   }
 
   const cleared = await runLobby(memory, failing);
 
   expect(cleared.fact).toBeUndefined();
-  expect(cleared.memory.plan).toBeUndefined();
+  expect(planOf(cleared.memory)).toBeUndefined();
   expect(cleared.memory.champions).toBeUndefined();
 });
 
@@ -234,12 +249,20 @@ test("a match that already started ends the plan", async () => {
   );
 
   expect(stepped.fact).toEqual({ kind: "in-game" });
-  expect(stepped.memory.plan).toBeUndefined();
+  expect(planOf(stepped.memory)).toBeUndefined();
 
   const again = await runLobby(stepped.memory, async () => '"InProgress"');
 
   expect(again.fact).toBeUndefined();
 });
+
+function planOf(memory: LobbyMemory): LobbyPlan | undefined {
+  if (memory.status === "idle") {
+    return undefined;
+  }
+
+  return memory.plan;
+}
 
 function memoryFor(text: string): LobbyMemory {
   const ask = parseLobby(text);

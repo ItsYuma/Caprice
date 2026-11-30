@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::mem;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
@@ -35,10 +36,58 @@ struct TalkGate {
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
-struct DownChord<T> {
-    id: T,
-    at: Instant,
-    live: bool,
+enum ChordState<T> {
+    Idle,
+    Arming { id: T, since: Instant },
+    Held { id: T },
+}
+
+impl<T: PartialEq> ChordState<T> {
+    fn press(&mut self, id: T, at: Instant) {
+        if matches!(self, Self::Idle) {
+            *self = Self::Arming { id, since: at };
+        }
+    }
+
+    fn release(&mut self, id: T) -> bool {
+        let ended = match self {
+            Self::Held { id: current } if *current == id => Some(true),
+            Self::Arming { id: current, .. } if *current == id => Some(false),
+            Self::Idle | Self::Arming { .. } | Self::Held { .. } => None,
+        };
+        let Some(live) = ended else {
+            return false;
+        };
+        *self = Self::Idle;
+        live
+    }
+
+    fn mature(&mut self, now: Instant, hold: Duration) -> bool {
+        let ready = match self {
+            Self::Arming { since, .. } => now.saturating_duration_since(*since) >= hold,
+            Self::Idle | Self::Held { .. } => false,
+        };
+        if !ready {
+            return false;
+        }
+        let Self::Arming { id, .. } = mem::replace(self, Self::Idle) else {
+            return false;
+        };
+        *self = Self::Held { id };
+        true
+    }
+
+    fn poll_wait(&self, now: Instant) -> Duration {
+        let Self::Arming { since, .. } = self else {
+            return TALK_POLL;
+        };
+        let left = TALK_HOLD.saturating_sub(now.saturating_duration_since(*since));
+        if left.is_zero() || left > TALK_POLL {
+            TALK_POLL
+        } else {
+            left
+        }
+    }
 }
 
 pub(crate) fn install(app: &AppHandle) {
@@ -131,25 +180,25 @@ fn run(app: AppHandle, commands: Receiver<TalkCommand>) {
         }
     };
     let mut armed: HashMap<String, HotkeyId> = HashMap::new();
-    let mut down: Option<DownChord<HotkeyId>> = None;
+    let mut chord = ChordState::Idle;
 
     loop {
         while let Some(event) = manager.try_recv() {
             match event.state {
-                HotkeyState::Pressed => note_press(&mut down, event.id, Instant::now()),
+                HotkeyState::Pressed => chord.press(event.id, Instant::now()),
                 HotkeyState::Released => {
-                    if note_release(&mut down, event.id) {
+                    if chord.release(event.id) {
                         let _ = app.emit(talk_edge(event.state), ());
                     }
                 }
             }
         }
 
-        if mature(&mut down, Instant::now(), TALK_HOLD) {
+        if chord.mature(Instant::now(), TALK_HOLD) {
             let _ = app.emit(talk_edge(HotkeyState::Pressed), ());
         }
 
-        let wait = poll_wait(down.as_ref(), Instant::now());
+        let wait = chord.poll_wait(Instant::now());
 
         match commands.recv_timeout(wait) {
             Ok(TalkCommand::Arm { accelerator, reply }) => {
@@ -274,61 +323,6 @@ fn talk_edge(state: HotkeyState) -> &'static str {
     match state {
         HotkeyState::Pressed => TALK_PRESS,
         HotkeyState::Released => TALK_RELEASE,
-    }
-}
-
-fn note_press<T: PartialEq>(down: &mut Option<DownChord<T>>, id: T, at: Instant) {
-    if down.is_none() {
-        *down = Some(DownChord {
-            id,
-            at,
-            live: false,
-        });
-    }
-}
-
-fn note_release<T: PartialEq>(down: &mut Option<DownChord<T>>, id: T) -> bool {
-    match down {
-        Some(current) if current.id == id && current.live => {
-            *down = None;
-            true
-        }
-        Some(current) if current.id == id => {
-            *down = None;
-            false
-        }
-        _ => false,
-    }
-}
-
-fn mature<T>(down: &mut Option<DownChord<T>>, now: Instant, hold: Duration) -> bool {
-    let Some(current) = down.as_mut() else {
-        return false;
-    };
-
-    if current.live || now.saturating_duration_since(current.at) < hold {
-        return false;
-    }
-
-    current.live = true;
-    true
-}
-
-fn poll_wait<T>(down: Option<&DownChord<T>>, now: Instant) -> Duration {
-    let Some(current) = down else {
-        return TALK_POLL;
-    };
-
-    if current.live {
-        return TALK_POLL;
-    }
-
-    let left = TALK_HOLD.saturating_sub(now.saturating_duration_since(current.at));
-
-    if left.is_zero() || left > TALK_POLL {
-        TALK_POLL
-    } else {
-        left
     }
 }
 

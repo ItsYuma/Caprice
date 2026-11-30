@@ -35,7 +35,7 @@ impl Feeder {
         }
     }
 
-    pub(super) fn stop(mut self) -> Result<(), String> {
+    pub(super) fn stop(&mut self) -> Result<(), String> {
         self.stop.store(true, Ordering::Release);
         let Some(done) = self.done.take() else {
             return Err("speech feeder stopped".to_string());

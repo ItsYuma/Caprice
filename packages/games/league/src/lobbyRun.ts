@@ -16,27 +16,37 @@ export type LobbyCall = (request: string) => Promise<string>;
 
 export const lobbyMissLimit = 4;
 
+export type ToggleStep = "off" | "pending" | "done";
+
+export type ChampionStep =
+  | { readonly status: "off" }
+  | { readonly status: "pending"; readonly target: string }
+  | { readonly status: "done"; readonly target: string };
+
 export type LobbyPlan = {
-  queue: boolean;
-  accept: boolean;
-  ban: string;
-  pick: string;
-  queued: boolean;
-  accepted: boolean;
-  banDone: boolean;
-  pickDone: boolean;
-  queueTold: boolean;
-  acceptTold: boolean;
-  banTold: boolean;
-  pickTold: boolean;
+  readonly queue: ToggleStep;
+  readonly accept: ToggleStep;
+  readonly ban: ChampionStep;
+  readonly pick: ChampionStep;
 };
 
-export type LobbyMemory = {
-  plan: LobbyPlan | undefined;
-  champions: readonly Champion[] | undefined;
-  misses: number;
-  downTold: boolean;
-};
+export type ClientHealth =
+  | { readonly status: "healthy" }
+  | { readonly status: "degraded"; readonly misses: number };
+
+export type LobbyMemory =
+  | {
+      readonly status: "idle";
+      readonly champions: readonly Champion[] | undefined;
+    }
+  | {
+      readonly status: "active";
+      readonly plan: LobbyPlan;
+      readonly champions: readonly Champion[] | undefined;
+      readonly health: ClientHealth;
+    };
+
+type ActiveMemory = Extract<LobbyMemory, { readonly status: "active" }>;
 
 export type LobbyFact =
   | { kind: "down" }
@@ -70,35 +80,22 @@ const sessionPath = "GET /lol-champ-select/v1/session";
 const summaryPath = "GET /lol-game-data/assets/v1/champion-summary.json";
 
 export function emptyMemory(): LobbyMemory {
-  return {
-    plan: undefined,
-    champions: undefined,
-    misses: 0,
-    downTold: false,
-  };
+  return { status: "idle", champions: undefined };
 }
 
 export function applyAsk(memory: LobbyMemory, ask: LobbyAsk): LobbyMemory {
-  const previous = memory.plan;
+  const previous = memory.status === "active" ? memory.plan : undefined;
 
   return {
+    status: "active",
     plan: {
-      queue: ask.queue || previous?.queue === true,
-      accept: ask.accept || previous?.accept === true,
-      ban: ask.ban.length > 0 ? ask.ban : (previous?.ban ?? ""),
-      pick: ask.pick.length > 0 ? ask.pick : (previous?.pick ?? ""),
-      queued: ask.queue ? false : previous?.queued === true,
-      accepted: ask.accept ? false : previous?.accepted === true,
-      banDone: ask.ban.length > 0 ? false : previous?.banDone === true,
-      pickDone: ask.pick.length > 0 ? false : previous?.pickDone === true,
-      queueTold: ask.queue ? false : previous?.queueTold === true,
-      acceptTold: ask.accept ? false : previous?.acceptTold === true,
-      banTold: ask.ban.length > 0 ? false : previous?.banTold === true,
-      pickTold: ask.pick.length > 0 ? false : previous?.pickTold === true,
+      queue: mergeToggle(ask.queue, previous?.queue),
+      accept: mergeToggle(ask.accept, previous?.accept),
+      ban: mergeChampion(ask.ban, previous?.ban),
+      pick: mergeChampion(ask.pick, previous?.pick),
     },
     champions: memory.champions,
-    misses: 0,
-    downTold: false,
+    health: { status: "healthy" },
   };
 }
 
@@ -106,12 +103,11 @@ export async function runLobby(
   memory: LobbyMemory,
   lcu: LobbyCall,
 ): Promise<LobbyStep> {
-  const plan = memory.plan;
-
-  if (plan === undefined) {
+  if (memory.status !== "active") {
     return { memory, fact: undefined, snapshot: undefined };
   }
 
+  const plan = memory.plan;
   const read = await tryCatch(lcu(phasePath), "league client failed");
 
   if (!read.ok) {
@@ -124,7 +120,13 @@ export async function runLobby(
     return miss(memory);
   }
 
-  const base: LobbyMemory = { ...memory, misses: 0, downTold: false };
+  const base: ActiveMemory = {
+    status: "active",
+    plan: memory.plan,
+    champions: memory.champions,
+    health: { status: "healthy" },
+  };
+
   const stop = stopped(phase);
 
   if (stop === "game") {
@@ -135,27 +137,19 @@ export async function runLobby(
     return settle(base, plan, { kind: "gone" }, true);
   }
 
-  if (plan.queue && !plan.queued && queuedAlready(phase)) {
-    const next = { ...plan, queued: true, queueTold: true };
-
-    if (plan.queueTold) {
-      return afterQueue(base, next, phase, lcu);
-    }
-
-    return settle(base, next, { kind: "queued", already: true });
-  }
-
-  if (plan.queue && !plan.queued && phase === "None") {
+  if (plan.queue === "pending" && queuedAlready(phase)) {
     return settle(
       base,
-      { ...plan, queue: false, queueTold: true },
-      {
-        kind: "no-lobby",
-      },
+      { ...plan, queue: "done" },
+      { kind: "queued", already: true },
     );
   }
 
-  if (plan.queue && !plan.queued && phase === "Lobby") {
+  if (plan.queue === "pending" && phase === "None") {
+    return settle(base, { ...plan, queue: "off" }, { kind: "no-lobby" });
+  }
+
+  if (plan.queue === "pending" && phase === "Lobby") {
     return search(base, plan, lcu);
   }
 
@@ -168,14 +162,14 @@ async function afterQueue(
   phase: string,
   lcu: LobbyCall,
 ): Promise<LobbyStep> {
-  if (plan.accept && !plan.accepted && phase === "ReadyCheck") {
+  if (plan.accept === "pending" && phase === "ReadyCheck") {
     return acceptReady(memory, plan, lcu);
   }
 
   let next = plan;
 
-  if (plan.accept && !plan.accepted && pastReady(phase)) {
-    next = { ...plan, accept: false, acceptTold: true };
+  if (plan.accept === "pending" && pastReady(phase)) {
+    next = { ...plan, accept: "off" };
 
     if (!pending(next)) {
       return settle(memory, next, { kind: "accept-missed" });
@@ -202,40 +196,22 @@ async function search(
     if (message.includes("already")) {
       return settle(
         memory,
-        { ...plan, queued: true, queueTold: true },
-        {
-          kind: "queued",
-          already: true,
-        },
+        { ...plan, queue: "done" },
+        { kind: "queued", already: true },
       );
     }
 
     if (message.includes("404")) {
-      return settle(
-        memory,
-        { ...plan, queue: false, queueTold: true },
-        {
-          kind: "no-lobby",
-        },
-      );
+      return settle(memory, { ...plan, queue: "off" }, { kind: "no-lobby" });
     }
 
-    return settle(
-      memory,
-      { ...plan, queue: false, queueTold: true },
-      {
-        kind: "queue-failed",
-      },
-    );
+    return settle(memory, { ...plan, queue: "off" }, { kind: "queue-failed" });
   }
 
   return settle(
     memory,
-    { ...plan, queued: true, queueTold: true },
-    {
-      kind: "queued",
-      already: false,
-    },
+    { ...plan, queue: "done" },
+    { kind: "queued", already: false },
   );
 }
 
@@ -257,13 +233,7 @@ async function acceptReady(
   }
 
   if (ready.response.toLowerCase() === "accepted") {
-    return settle(
-      memory,
-      { ...plan, accepted: true, acceptTold: true },
-      {
-        kind: "accepted",
-      },
-    );
+    return settle(memory, { ...plan, accept: "done" }, { kind: "accepted" });
   }
 
   const posted = await tryCatch(lcu(acceptPath), "league client failed");
@@ -272,13 +242,7 @@ async function acceptReady(
     return settle(memory, plan, undefined);
   }
 
-  return settle(
-    memory,
-    { ...plan, accepted: true, acceptTold: true },
-    {
-      kind: "accepted",
-    },
-  );
+  return settle(memory, { ...plan, accept: "done" }, { kind: "accepted" });
 }
 
 async function selectStep(
@@ -320,13 +284,15 @@ async function banIn(
   session: ChampSelect,
   lcu: LobbyCall,
 ): Promise<LobbyStep> {
+  if (plan.ban.status !== "pending") {
+    return settle(memory, plan, undefined);
+  }
+
   if (!actionKindPresent(session, "ban")) {
     return settle(
       memory,
-      { ...plan, banDone: true, banTold: true },
-      {
-        kind: "ban-skipped",
-      },
+      { ...plan, ban: { status: "done", target: plan.ban.target } },
+      { kind: "ban-skipped" },
     );
   }
 
@@ -361,7 +327,13 @@ async function lockNamed(
   actionId: number,
   kind: "ban" | "pick",
 ): Promise<LobbyStep> {
-  const query = kind === "ban" ? plan.ban : plan.pick;
+  const step = kind === "ban" ? plan.ban : plan.pick;
+
+  if (step.status !== "pending") {
+    return settle(memory, plan, undefined);
+  }
+
+  const query = step.target;
   const champions = memory.champions;
 
   if (champions === undefined || champions.length === 0) {
@@ -374,21 +346,15 @@ async function lockNamed(
     if (kind === "ban") {
       return settle(
         memory,
-        { ...plan, ban: "", banDone: true, banTold: true },
-        {
-          kind: "ban-unknown",
-          query,
-        },
+        { ...plan, ban: { status: "off" } },
+        { kind: "ban-unknown", query },
       );
     }
 
     return settle(
       memory,
-      { ...plan, pick: "", pickDone: true, pickTold: true },
-      {
-        kind: "pick-unknown",
-        query,
-      },
+      { ...plan, pick: { status: "off" } },
+      { kind: "pick-unknown", query },
     );
   }
 
@@ -402,14 +368,14 @@ async function lockNamed(
     if (kind === "ban") {
       return settle(
         memory,
-        { ...plan, ban: champion.name, banDone: true, banTold: true },
+        { ...plan, ban: { status: "done", target: champion.name } },
         { kind: "ban-failed", name: champion.name },
       );
     }
 
     return settle(
       memory,
-      { ...plan, pick: champion.name, pickDone: true, pickTold: true },
+      { ...plan, pick: { status: "done", target: champion.name } },
       { kind: "pick-failed", name: champion.name },
     );
   }
@@ -417,14 +383,14 @@ async function lockNamed(
   if (kind === "ban") {
     return settle(
       memory,
-      { ...plan, ban: champion.name, banDone: true, banTold: true },
+      { ...plan, ban: { status: "done", target: champion.name } },
       { kind: "banned", name: champion.name },
     );
   }
 
   return settle(
     memory,
-    { ...plan, pick: champion.name, pickDone: true, pickTold: true },
+    { ...plan, pick: { status: "done", target: champion.name } },
     { kind: "picked", name: champion.name },
   );
 }
@@ -447,6 +413,10 @@ async function ensureChampions(
 
   if (champions.length === 0) {
     return memory;
+  }
+
+  if (memory.status === "idle") {
+    return { status: "idle", champions };
   }
 
   return { ...memory, champions };
@@ -487,25 +457,29 @@ async function lockChampion(
   return finished.ok;
 }
 
-function miss(memory: LobbyMemory): LobbyStep {
-  const misses = memory.misses + 1;
+function miss(memory: ActiveMemory): LobbyStep {
+  const misses =
+    memory.health.status === "healthy" ? 1 : memory.health.misses + 1;
 
   if (misses >= lobbyMissLimit) {
     return {
-      memory: {
-        plan: undefined,
-        champions: undefined,
-        misses: 0,
-        downTold: false,
-      },
+      memory: { status: "idle", champions: undefined },
       fact: undefined,
       snapshot: memory.plan,
     };
   }
 
+  const fact: LobbyFact | undefined =
+    memory.health.status === "healthy" ? { kind: "down" } : undefined;
+
   return {
-    memory: { ...memory, misses, downTold: true },
-    fact: memory.downTold ? undefined : { kind: "down" },
+    memory: {
+      status: "active",
+      plan: memory.plan,
+      champions: memory.champions,
+      health: { status: "degraded", misses },
+    },
+    fact,
     snapshot: memory.plan,
   };
 }
@@ -516,33 +490,63 @@ function settle(
   fact: LobbyFact | undefined,
   clear = false,
 ): LobbyStep {
+  if (clear || !pending(plan)) {
+    return {
+      memory: { status: "idle", champions: memory.champions },
+      fact,
+      snapshot: plan,
+    };
+  }
+
   return {
     memory: {
-      plan: clear || !pending(plan) ? undefined : plan,
+      status: "active",
+      plan,
       champions: memory.champions,
-      misses: 0,
-      downTold: false,
+      health: { status: "healthy" },
     },
     fact,
     snapshot: plan,
   };
 }
 
+function mergeToggle(
+  asked: boolean,
+  previous: ToggleStep | undefined,
+): ToggleStep {
+  if (asked) {
+    return "pending";
+  }
+
+  return previous ?? "off";
+}
+
+function mergeChampion(
+  query: string,
+  previous: ChampionStep | undefined,
+): ChampionStep {
+  if (query.length > 0) {
+    return { status: "pending", target: query };
+  }
+
+  return previous ?? { status: "off" };
+}
+
 function pending(plan: LobbyPlan): boolean {
   return (
     banPending(plan) ||
     pickPending(plan) ||
-    (plan.queue && !plan.queued) ||
-    (plan.accept && !plan.accepted)
+    plan.queue === "pending" ||
+    plan.accept === "pending"
   );
 }
 
 function banPending(plan: LobbyPlan): boolean {
-  return plan.ban.length > 0 && !plan.banDone;
+  return plan.ban.status === "pending";
 }
 
 function pickPending(plan: LobbyPlan): boolean {
-  return plan.pick.length > 0 && !plan.pickDone;
+  return plan.pick.status === "pending";
 }
 
 function queuedAlready(phase: string): boolean {

@@ -4,6 +4,7 @@ import { parseLiveMatch, type LiveMatch } from "./liveMatch.ts";
 import { remarkCue, remarkFallback } from "./matchLine.ts";
 import {
   freshWatch,
+  isInMatch,
   markNoted,
   stepWatch,
   type Remark,
@@ -22,6 +23,29 @@ export const remarkGapMs = 12_000;
 
 export const urgentGapMs = 4_000;
 
+export type PollHealth =
+  | { readonly status: "connected" }
+  | { readonly status: "missing"; readonly misses: number };
+
+type SpeakCooldown =
+  | { readonly status: "ready" }
+  | { readonly status: "spoken"; readonly at: number };
+
+export type FollowState =
+  | { readonly status: "disconnected" }
+  | {
+      readonly status: "connected";
+      readonly watch: Watch;
+      readonly cooldown: SpeakCooldown;
+      readonly health: Extract<PollHealth, { readonly status: "connected" }>;
+    }
+  | {
+      readonly status: "missing";
+      readonly watch: Watch;
+      readonly cooldown: SpeakCooldown;
+      readonly health: Extract<PollHealth, { readonly status: "missing" }>;
+    };
+
 export function followLeague(read: () => Promise<string>): GameFollow {
   return (speak, signal) =>
     followMatch(read, speak, signal, abortableSleep, () => Date.now());
@@ -34,9 +58,12 @@ export async function followMatch(
   sleep: (ms: number, signal: AbortSignal) => Promise<void>,
   now: () => number,
 ): Promise<void> {
-  let watch = freshWatch();
-  let misses = 0;
-  let spokenAt = -1;
+  let state: FollowState = {
+    status: "connected",
+    watch: freshWatch(),
+    cooldown: { status: "ready" },
+    health: { status: "connected" },
+  };
 
   while (!signal.aborted) {
     const match = await readMatch(read);
@@ -46,36 +73,85 @@ export async function followMatch(
     }
 
     if (match === undefined) {
-      misses += 1;
-
-      if (misses >= matchMissLimit) {
-        watch = freshWatch();
-        spokenAt = -1;
-      }
+      state = missPoll(state);
     } else {
-      misses = 0;
-      const stepped = stepWatch(watch, match);
-      watch = stepped.watch;
-
-      if (
-        stepped.remark !== undefined &&
-        due(stepped.remark, spokenAt, now())
-      ) {
-        const said = await sayRemark(watch, match, stepped.remark, speak);
-
-        if (said.spoken) {
-          spokenAt = now();
-          watch = said.watch;
-        }
-      }
+      state = await succeedPoll(state, match, speak, now);
     }
 
     if (signal.aborted) {
       return;
     }
 
-    await sleep(watch.inMatch ? matchPollMs : matchIdlePollMs, signal);
+    await sleep(pollInterval(state), signal);
   }
+}
+
+function missPoll(state: FollowState): FollowState {
+  if (state.status === "disconnected") {
+    return state;
+  }
+
+  const misses = state.status === "missing" ? state.health.misses + 1 : 1;
+
+  if (misses >= matchMissLimit) {
+    return { status: "disconnected" };
+  }
+
+  return {
+    status: "missing",
+    watch: state.watch,
+    cooldown: state.cooldown,
+    health: { status: "missing", misses },
+  };
+}
+
+async function succeedPoll(
+  state: FollowState,
+  match: LiveMatch,
+  speak: (cue: string, fallback: string) => Promise<boolean>,
+  now: () => number,
+): Promise<FollowState> {
+  const watch = state.status === "disconnected" ? freshWatch() : state.watch;
+  const cooldown = state.status === "disconnected" ? ready() : state.cooldown;
+
+  const stepped = stepWatch(watch, match);
+
+  if (stepped.remark === undefined || !due(stepped.remark, cooldown, now())) {
+    return connected(stepped.watch, cooldown);
+  }
+
+  const said = await sayRemark(stepped.watch, match, stepped.remark, speak);
+
+  if (!said.spoken) {
+    return connected(said.watch, cooldown);
+  }
+
+  return remarkSpoken(said.watch, now());
+}
+
+function ready(): SpeakCooldown {
+  return { status: "ready" };
+}
+
+function remarkSpoken(watch: Watch, at: number): FollowState {
+  return connected(watch, { status: "spoken", at });
+}
+
+function connected(watch: Watch, cooldown: SpeakCooldown): FollowState {
+  return {
+    status: "connected",
+    watch,
+    cooldown,
+    health: { status: "connected" },
+  };
+}
+
+function pollInterval(state: FollowState): number {
+  if (state.status !== "disconnected" && isInMatch(state.watch)) {
+    return matchPollMs;
+  }
+
+  return matchIdlePollMs;
 }
 
 export function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -112,8 +188,8 @@ async function readMatch(
   }
 }
 
-function due(remark: Remark, spokenAt: number, now: number): boolean {
-  if (spokenAt < 0 || remark.kind === "ended") {
+function due(remark: Remark, cooldown: SpeakCooldown, now: number): boolean {
+  if (cooldown.status === "ready" || remark.kind === "ended") {
     return true;
   }
 
@@ -122,7 +198,7 @@ function due(remark: Remark, spokenAt: number, now: number): boolean {
       ? urgentGapMs
       : remarkGapMs;
 
-  return now - spokenAt >= gap;
+  return now - cooldown.at >= gap;
 }
 
 async function sayRemark(

@@ -1,5 +1,6 @@
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 use tauri::{AppHandle, Emitter};
@@ -33,7 +34,19 @@ const STRINGS: &[&str] = &[
     "ttsModelId",
 ];
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
+enum RecordingMode {
+    Hold,
+    Vad,
+}
+
+#[derive(Clone, Copy)]
+enum TalkChord {
+    Both,
+    AltSpace,
+    CtrlSpace,
+}
+
 struct LiveSpeech {
     stt_engine: String,
     stt_model: String,
@@ -43,12 +56,26 @@ struct LiveSpeech {
     tts_url: String,
     tts_voice: String,
     tts_api_key: String,
-    recording_mode: String,
+    recording_mode: RecordingMode,
     vad_sensitivity: u8,
-    talk_chord: String,
+    talk_chord: TalkChord,
 }
 
-static LIVE: Mutex<Option<LiveSpeech>> = Mutex::new(None);
+enum LiveState {
+    Unloaded,
+    Loaded(LiveSpeech),
+}
+
+static LIVE: Mutex<LiveState> = Mutex::new(LiveState::Unloaded);
+
+impl RecordingMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Hold => "hold",
+            Self::Vad => "vad",
+        }
+    }
+}
 
 #[tauri::command]
 pub(crate) fn settings_get() -> Result<Value, String> {
@@ -110,35 +137,34 @@ pub(crate) fn tts_api_key() -> String {
 }
 
 pub(crate) fn recording_mode() -> String {
-    if let Some(live) = live_snapshot() {
-        return live.recording_mode;
-    }
-    match read_stored(&config_path()) {
-        Ok(value) => mode_field(&value).to_string(),
-        Err(_) => "hold".to_string(),
+    match &*crate::lock(&LIVE) {
+        LiveState::Loaded(live) => live.recording_mode.as_str().to_string(),
+        LiveState::Unloaded => match read_stored(&config_path()) {
+            Ok(value) => mode_field(&value).to_string(),
+            Err(_) => RecordingMode::Hold.as_str().to_string(),
+        },
     }
 }
 
 pub(crate) fn vad_sensitivity() -> u8 {
-    if let Some(live) = live_snapshot() {
-        return live.vad_sensitivity;
-    }
-    match read_stored(&config_path()) {
-        Ok(value) => u8::try_from(sensitivity_field(&value)).unwrap_or(40),
-        Err(_) => 40,
+    match &*crate::lock(&LIVE) {
+        LiveState::Loaded(live) => live.vad_sensitivity,
+        LiveState::Unloaded => match read_stored(&config_path()) {
+            Ok(value) => u8::try_from(sensitivity_field(&value)).unwrap_or(40),
+            Err(_) => 40,
+        },
     }
 }
 
 pub(crate) fn allowed_talk_accelerators() -> Vec<&'static str> {
-    let chord = if let Some(live) = live_snapshot() {
-        live.talk_chord
-    } else {
-        match read_stored(&config_path()) {
-            Ok(value) => chord_field(&value).to_string(),
-            Err(_) => "both".to_string(),
-        }
+    let chord = match &*crate::lock(&LIVE) {
+        LiveState::Loaded(live) => live.talk_chord,
+        LiveState::Unloaded => match read_stored(&config_path()) {
+            Ok(value) => talk_chord_of(chord_field(&value)),
+            Err(_) => TalkChord::Both,
+        },
     };
-    accelerators_for(&chord)
+    chord_accelerators(chord)
 }
 
 pub(crate) fn models_dir() -> PathBuf {
@@ -191,18 +217,14 @@ fn env_or_empty(name: &str) -> String {
 }
 
 fn live_or_env(pick: impl FnOnce(&LiveSpeech) -> String, name: &str) -> String {
-    if let Some(live) = live_snapshot() {
-        return pick(&live);
+    match &*crate::lock(&LIVE) {
+        LiveState::Loaded(live) => pick(live),
+        LiveState::Unloaded => std::env::var(name).unwrap_or_default(),
     }
-    std::env::var(name).unwrap_or_default()
-}
-
-fn live_snapshot() -> Option<LiveSpeech> {
-    lock(&LIVE).clone()
 }
 
 fn publish_live(saved: &Value) {
-    *lock(&LIVE) = Some(LiveSpeech {
+    *crate::lock(&LIVE) = LiveState::Loaded(LiveSpeech {
         stt_engine: string_field(saved, "sttEngine"),
         stt_model: string_field(saved, "sttModel"),
         stt_url: string_field(saved, "sttUrl"),
@@ -211,10 +233,45 @@ fn publish_live(saved: &Value) {
         tts_url: string_field(saved, "ttsUrl"),
         tts_voice: string_field(saved, "ttsVoice"),
         tts_api_key: string_field(saved, "ttsApiKey"),
-        recording_mode: mode_field(saved).to_string(),
+        recording_mode: recording_mode_of(mode_field(saved)),
         vad_sensitivity: u8::try_from(sensitivity_field(saved)).unwrap_or(40),
-        talk_chord: chord_field(saved).to_string(),
+        talk_chord: talk_chord_of(chord_field(saved)),
     });
+}
+
+pub(crate) fn duration_ms(name: &str, default_ms: u64) -> Result<(Duration, u64), String> {
+    match std::env::var(name) {
+        Err(_) => Ok((Duration::from_millis(default_ms), default_ms)),
+        Ok(raw) => parse_ms(name, raw.trim(), default_ms),
+    }
+}
+
+fn parse_ms(name: &str, raw: &str, default_ms: u64) -> Result<(Duration, u64), String> {
+    if raw.is_empty() {
+        return Ok((Duration::from_millis(default_ms), default_ms));
+    }
+    let ms: u64 = raw
+        .parse()
+        .map_err(|_| format!("{name} is not a whole number of milliseconds"))?;
+    if ms == 0 {
+        return Err(format!("{name} is not a whole number of milliseconds"));
+    }
+    Ok((Duration::from_millis(ms), ms))
+}
+
+fn recording_mode_of(text: &str) -> RecordingMode {
+    match text {
+        "vad" => RecordingMode::Vad,
+        _ => RecordingMode::Hold,
+    }
+}
+
+fn talk_chord_of(text: &str) -> TalkChord {
+    match text {
+        "alt-space" => TalkChord::AltSpace,
+        "ctrl-space" => TalkChord::CtrlSpace,
+        _ => TalkChord::Both,
+    }
 }
 
 fn write_at(path: &std::path::Path, patch: &Value) -> Result<Value, String> {
@@ -441,17 +498,14 @@ fn games_field(value: &Value) -> Vec<String> {
 }
 
 fn accelerators_for(chord: &str) -> Vec<&'static str> {
-    match chord {
-        "alt-space" => vec!["Alt+Space"],
-        "ctrl-space" => vec!["Ctrl+Space"],
-        _ => vec!["Alt+Space", "Ctrl+Space"],
-    }
+    chord_accelerators(talk_chord_of(chord))
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
+fn chord_accelerators(chord: TalkChord) -> Vec<&'static str> {
+    match chord {
+        TalkChord::AltSpace => vec!["Alt+Space"],
+        TalkChord::CtrlSpace => vec!["Ctrl+Space"],
+        TalkChord::Both => vec!["Alt+Space", "Ctrl+Space"],
     }
 }
 

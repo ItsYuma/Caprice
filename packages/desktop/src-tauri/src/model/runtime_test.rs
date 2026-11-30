@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::{
-    advance, probe_ready, spawn_ollama, Action, ChildProc, Gate, Kind, Owned, Plan, SpawnSpec,
+    advance, probe_ready, spawn_ollama, Action, ChildProc, EnsurePhase, Gate, Kind, Owned, Plan,
+    RuntimeState, SpawnSpec,
 };
 
 fn ollama(executable: &str) -> Plan {
@@ -76,13 +77,13 @@ fn failed(action: Action) -> String {
 fn external_stops_an_owned_child_and_does_not_spawn() {
     let child = Fake::alive();
     let mut gate = Gate {
-        owned: Some(Owned {
+        state: RuntimeState::Managed(Owned {
             endpoint: "http://127.0.0.1:11434".to_string(),
             executable: "ollama".to_string(),
             child: child.clone(),
         }),
     };
-    let mut spawned = false;
+    let mut phase = EnsurePhase::Initial;
     let spawns = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&spawns);
     let action = advance(
@@ -90,7 +91,7 @@ fn external_stops_an_owned_child_and_does_not_spawn() {
         &external(),
         Instant::now(),
         false,
-        &mut spawned,
+        &mut phase,
         |_| {
             counted.fetch_add(1, Ordering::AcqRel);
             Ok(Fake::alive())
@@ -99,26 +100,28 @@ fn external_stops_an_owned_child_and_does_not_spawn() {
 
     assert!(matches!(action, Action::Ready));
     assert!(child.stopped());
-    assert!(gate.owned.is_none());
+    assert!(matches!(gate.state, RuntimeState::Unmanaged));
     assert_eq!(spawns.load(Ordering::Acquire), 0);
 }
 
 #[test]
 fn a_ready_endpoint_is_used_without_taking_ownership() {
     let sentinel = Fake::alive();
-    let mut gate: Gate<Fake> = Gate { owned: None };
-    let mut spawned = false;
+    let mut gate: Gate<Fake> = Gate {
+        state: RuntimeState::Unmanaged,
+    };
+    let mut phase = EnsurePhase::Initial;
     let action = advance(
         &mut gate,
         &ollama("ollama"),
         Instant::now() + Duration::from_secs(5),
         true,
-        &mut spawned,
+        &mut phase,
         |_| Ok(sentinel.clone()),
     );
 
     assert!(matches!(action, Action::Ready));
-    assert!(gate.owned.is_none());
+    assert!(matches!(gate.state, RuntimeState::Unmanaged));
     assert!(!sentinel.stopped());
 }
 
@@ -126,36 +129,38 @@ fn a_ready_endpoint_is_used_without_taking_ownership() {
 fn switching_endpoints_stops_only_the_owned_child() {
     let previous = Fake::alive();
     let mut gate = Gate {
-        owned: Some(Owned {
+        state: RuntimeState::Managed(Owned {
             endpoint: "http://10.0.0.8:11434".to_string(),
             executable: "old".to_string(),
             child: previous.clone(),
         }),
     };
-    let mut spawned = false;
+    let mut phase = EnsurePhase::Initial;
     let action = advance(
         &mut gate,
         &ollama("ollama"),
         Instant::now() + Duration::from_secs(5),
         true,
-        &mut spawned,
+        &mut phase,
         |_| Ok(Fake::alive()),
     );
 
     assert!(matches!(action, Action::Ready));
     assert!(previous.stopped());
-    assert!(gate.owned.is_none());
+    assert!(matches!(gate.state, RuntimeState::Unmanaged));
 }
 
 #[test]
 fn a_live_child_is_reused_for_the_same_endpoint() {
     let child = Fake::alive();
-    let mut gate = Gate { owned: None };
-    let mut spawned = false;
+    let mut gate = Gate {
+        state: RuntimeState::Unmanaged,
+    };
+    let mut phase = EnsurePhase::Initial;
     let mut spawns = 0;
     let later = Instant::now() + Duration::from_secs(30);
     let plan = ollama("C:\\Program Files\\Ollama\\ollama.exe");
-    let action = advance(&mut gate, &plan, later, false, &mut spawned, |_| {
+    let action = advance(&mut gate, &plan, later, false, &mut phase, |_| {
         spawns += 1;
         Ok(child.clone())
     });
@@ -163,76 +168,84 @@ fn a_live_child_is_reused_for_the_same_endpoint() {
     assert!(matches!(action, Action::Wait));
     assert_eq!(spawns, 1);
 
-    let action = advance(&mut gate, &plan, later, true, &mut spawned, |_| {
+    let action = advance(&mut gate, &plan, later, true, &mut phase, |_| {
         spawns += 1;
         Ok(child.clone())
     });
 
     assert!(matches!(action, Action::Ready));
     assert_eq!(spawns, 1);
-    assert!(gate.owned.is_some());
+    assert!(matches!(gate.state, RuntimeState::Managed(_)));
     assert!(!child.stopped());
 }
 
 #[test]
 fn a_failed_start_owns_nothing() {
-    let mut gate: Gate<Fake> = Gate { owned: None };
-    let mut spawned = false;
+    let mut gate: Gate<Fake> = Gate {
+        state: RuntimeState::Unmanaged,
+    };
+    let mut phase = EnsurePhase::Initial;
     let message = failed(advance(
         &mut gate,
         &ollama("ollama"),
         Instant::now() + Duration::from_secs(5),
         false,
-        &mut spawned,
+        &mut phase,
         |_| Err("not found".to_string()),
     ));
 
     assert_eq!(message, "the model runtime failed to start: not found");
-    assert!(gate.owned.is_none());
+    assert!(matches!(gate.state, RuntimeState::Unmanaged));
 }
 
 #[test]
 fn a_child_that_exits_is_not_kept() {
     let child = Fake::dead();
-    let mut gate = Gate { owned: None };
-    let mut spawned = false;
+    let mut gate = Gate {
+        state: RuntimeState::Unmanaged,
+    };
+    let mut phase = EnsurePhase::Initial;
     let message = failed(advance(
         &mut gate,
         &ollama("ollama"),
         Instant::now() + Duration::from_secs(5),
         false,
-        &mut spawned,
+        &mut phase,
         |_| Ok(child.clone()),
     ));
 
     assert_eq!(message, "the model runtime exited before it was ready");
     assert!(child.stopped());
-    assert!(gate.owned.is_none());
+    assert!(matches!(gate.state, RuntimeState::Unmanaged));
 }
 
 #[test]
 fn readiness_timeout_stops_the_owned_child() {
     let child = Fake::alive();
-    let mut gate = Gate { owned: None };
-    let mut spawned = false;
+    let mut gate = Gate {
+        state: RuntimeState::Unmanaged,
+    };
+    let mut phase = EnsurePhase::Initial;
     let message = failed(advance(
         &mut gate,
         &ollama("ollama"),
         Instant::now() - Duration::from_secs(1),
         false,
-        &mut spawned,
+        &mut phase,
         |_| Ok(child.clone()),
     ));
 
     assert_eq!(message, "the model runtime timed out");
     assert!(child.stopped());
-    assert!(gate.owned.is_none());
+    assert!(matches!(gate.state, RuntimeState::Unmanaged));
 }
 
 #[test]
 fn serve_is_the_only_argument_and_it_is_not_a_shell() {
-    let mut gate: Gate<Fake> = Gate { owned: None };
-    let mut spawned = false;
+    let mut gate: Gate<Fake> = Gate {
+        state: RuntimeState::Unmanaged,
+    };
+    let mut phase = EnsurePhase::Initial;
     let mut seen = None;
     let plan = ollama("C:\\Program Files\\Ollama\\ollama.exe");
     let message = failed(advance(
@@ -240,7 +253,7 @@ fn serve_is_the_only_argument_and_it_is_not_a_shell() {
         &plan,
         Instant::now() + Duration::from_secs(5),
         false,
-        &mut spawned,
+        &mut phase,
         |spec| {
             seen = Some(spec.clone());
             Err("stop".to_string())

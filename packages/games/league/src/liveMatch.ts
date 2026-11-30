@@ -1,3 +1,16 @@
+import {
+  isBoolean,
+  isPlainObject,
+  isString,
+  parseJsonRecord,
+  readArray,
+  readNumber,
+  readObject,
+  readString,
+  type JsonRecord,
+  type JsonValue,
+} from "./json.ts";
+
 export type LivePlayer = {
   champion: string;
   summoner: string;
@@ -39,23 +52,10 @@ export type LiveMatch = {
   events: readonly LiveEvent[];
 };
 
-type JsonRecord = {
-  readonly [key: string]: JsonValue;
-};
-
-type JsonValue =
-  string | number | boolean | null | JsonRecord | readonly JsonValue[];
-
 export function parseLiveMatch(body: string): LiveMatch | undefined {
-  let parsed: unknown;
+  const parsed = parseJsonRecord(body);
 
-  try {
-    parsed = JSON.parse(body);
-  } catch {
-    return undefined;
-  }
-
-  if (!isPlainObject(parsed)) {
+  if (parsed === undefined) {
     return undefined;
   }
 
@@ -497,63 +497,4 @@ function readFlag(value: JsonRecord, key: string): boolean {
   }
 
   return false;
-}
-
-function readArray(value: JsonRecord, key: string): readonly JsonValue[] {
-  for (const [name, field] of Object.entries(value)) {
-    if (name === key && Array.isArray(field)) {
-      return field;
-    }
-  }
-
-  return [];
-}
-
-function readObject(value: JsonRecord, key: string): JsonRecord | undefined {
-  for (const [name, field] of Object.entries(value)) {
-    if (name === key && isPlainObject(field)) {
-      return field;
-    }
-  }
-
-  return undefined;
-}
-
-function readString(value: JsonRecord, key: string): string | undefined {
-  for (const [name, field] of Object.entries(value)) {
-    if (name === key && isString(field)) {
-      return field;
-    }
-  }
-
-  return undefined;
-}
-
-function readNumber(value: JsonRecord, key: string): number | undefined {
-  for (const [name, field] of Object.entries(value)) {
-    if (name === key && isNumber(field)) {
-      return field;
-    }
-  }
-
-  return undefined;
-}
-
-function isPlainObject(value: unknown): value is JsonRecord {
-  return Object.prototype.toString.call(value) === "[object Object]";
-}
-
-function isString(value: unknown): value is string {
-  return Object.prototype.toString.call(value) === "[object String]";
-}
-
-function isBoolean(value: unknown): value is boolean {
-  return Object.prototype.toString.call(value) === "[object Boolean]";
-}
-
-function isNumber(value: unknown): value is number {
-  return (
-    Object.prototype.toString.call(value) === "[object Number]" &&
-    Number.isFinite(value)
-  );
 }

@@ -11,7 +11,13 @@ test("the cue lists the fact and the steps still waiting", () => {
     throw new Error("ask");
   }
 
-  const plan = applyAsk(emptyMemory(), ask).plan;
+  const asked = applyAsk(emptyMemory(), ask);
+
+  if (asked.status !== "active") {
+    throw new Error("plan");
+  }
+
+  const plan = asked.plan;
 
   const cue = lobbyCue("find a match, ban zed, and pick ahri", queued(plan), [
     { kind: "queued", already: false },
@@ -50,5 +56,5 @@ function queued(plan: LobbyPlan | undefined): LobbyPlan | undefined {
     return undefined;
   }
 
-  return { ...plan, queued: true, queueTold: true };
+  return { ...plan, queue: "done" };
 }

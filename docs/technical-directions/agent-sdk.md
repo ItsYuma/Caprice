@@ -6,6 +6,6 @@ Tools are the existing tool type. `defineTool` adds a Zod schema: `parse` checks
 
 MCP servers are a list the desktop parsed from `CAPRICE_MCP`. Core connects HTTP, SSE, and stdio with the transports `@ai-sdk/mcp` exports, adapts the tools, and returns a `close`. A server that is down is a failed result. Core does not read the environment.
 
-The OpenAI-compatible provider sends the protocol body. The shell posts that body through the existing shell transport, so the page does not see the URL or the key. The browser posts it to the configured URL. The model name and the URL come from configuration.
+`chatModel` posts the OpenAI-compatible JSON body directly through the shell transport (`model_complete`) or browser `postJson`. On the shell path, Rust keeps the URL and the key. The model name and the URL come from configuration. `openCaprice` returns MCP's `close`, and desktop closes those connections on settings reload and unmount.
 
 Set aside: a second agent framework, and memory. Mastra stays deferred.

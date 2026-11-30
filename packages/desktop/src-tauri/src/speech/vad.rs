@@ -19,32 +19,64 @@ pub(super) fn voiced(samples: &[f32], sensitivity: f32) -> bool {
     rms >= threshold(sensitivity)
 }
 
+#[derive(Clone, Copy)]
+enum EndpointState {
+    WaitingForSpeech,
+    Speaking,
+    TrailingSilence { quiet_samples: u64 },
+    Ended,
+}
+
 pub(super) struct Endpoint {
     rate: u32,
-    speech: bool,
-    quiet: u64,
+    state: EndpointState,
 }
 
 impl Endpoint {
     pub(super) fn new(rate: u32) -> Self {
         Self {
             rate,
-            speech: false,
-            quiet: 0,
+            state: EndpointState::WaitingForSpeech,
         }
     }
 
     pub(super) fn push(&mut self, frame: &[f32], sensitivity: f32) -> bool {
         if voiced(frame, sensitivity) {
-            self.speech = true;
-            self.quiet = 0;
+            self.state = EndpointState::Speaking;
             return false;
         }
-        if !self.speech || frame.is_empty() {
+        if frame.is_empty() {
             return false;
         }
-        self.quiet = self.quiet.saturating_add(frame.len() as u64);
-        self.quiet >= quiet_samples(self.rate)
+        let added = frame.len() as u64;
+        let limit = quiet_samples(self.rate);
+        match self.state {
+            EndpointState::WaitingForSpeech => false,
+            EndpointState::Speaking => {
+                if added >= limit {
+                    self.state = EndpointState::Ended;
+                    true
+                } else {
+                    self.state = EndpointState::TrailingSilence {
+                        quiet_samples: added,
+                    };
+                    false
+                }
+            }
+            EndpointState::TrailingSilence { quiet_samples } => {
+                let quiet = quiet_samples.saturating_add(added);
+                if quiet >= limit {
+                    self.state = EndpointState::Ended;
+                    true
+                } else {
+                    self.state = EndpointState::TrailingSilence {
+                        quiet_samples: quiet,
+                    };
+                    false
+                }
+            }
+            EndpointState::Ended => true,
+        }
     }
 }
 

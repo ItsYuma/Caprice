@@ -16,43 +16,88 @@ export type PaceSlot = {
   current: PaceNote;
 };
 
+type PaceState =
+  | { readonly status: "idle" }
+  | { readonly status: "listening" }
+  | { readonly status: "hearing"; readonly releasedAt: number };
+
 export function paceListener(
   listener: PushListener,
   note: PaceSlot,
   now: () => number,
 ): PushListener {
-  let open = false;
-  let releasedAt = 0;
+  let state: PaceState = { status: "idle" };
 
   return {
     cancel() {
       listener.cancel();
     },
     release() {
-      if (open) {
-        try {
-          releasedAt = now();
-          note.current.begin("hear");
-        } catch {
-          releasedAt = 0;
-        }
+      switch (state.status) {
+        case "listening":
+        case "hearing":
+          try {
+            const releasedAt = now();
+
+            note.current.begin("hear");
+
+            if (releasedAt > 0) {
+              state = { status: "hearing", releasedAt };
+            } else {
+              state = { status: "listening" };
+            }
+          } catch {
+            state = { status: "listening" };
+          }
+
+          break;
+        case "idle":
+          break;
+        default:
+          assertNever(state);
       }
 
       listener.release();
     },
     async listen() {
-      open = true;
+      if (state.status === "idle") {
+        state = { status: "listening" };
+      }
 
       try {
         return await listener.listen();
       } finally {
-        open = false;
+        switch (state.status) {
+          case "hearing": {
+            const releasedAt = state.releasedAt;
 
-        if (releasedAt > 0) {
-          note.current.end("hear", Math.max(0, now() - releasedAt));
-          releasedAt = 0;
+            state = { status: "idle" };
+
+            let elapsed: number | undefined;
+
+            try {
+              elapsed = Math.max(0, now() - releasedAt);
+            } catch {
+              break;
+            }
+
+            note.current.end("hear", elapsed);
+
+            break;
+          }
+
+          case "listening":
+            state = { status: "idle" };
+
+            break;
+          default:
+            assertNever(state);
         }
       }
     },
   };
+}
+
+function assertNever(state: never): never {
+  throw new Error(`unexpected pace state ${String(state)}`);
 }

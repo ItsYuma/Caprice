@@ -70,20 +70,22 @@ function stateLines(
     return lines;
   }
 
-  if (snapshot.queue && !snapshot.queued && !coversQueue(facts)) {
+  if (snapshot.queue === "pending" && !coversQueue(facts)) {
     lines.push("Will start the queue.");
   }
 
-  if (snapshot.accept && !snapshot.accepted && !coversAccept(facts)) {
+  if (snapshot.accept === "pending" && !coversAccept(facts)) {
     lines.push("Will accept the ready check.");
   }
 
-  if (snapshot.ban.length > 0 && !snapshot.banDone && !coversBan(facts)) {
-    lines.push(`Will ban ${label(snapshot.ban)} when it is your turn.`);
+  if (snapshot.ban.status === "pending" && !coversBan(facts)) {
+    lines.push(`Will ban ${label(snapshot.ban.target)} when it is your turn.`);
   }
 
-  if (snapshot.pick.length > 0 && !snapshot.pickDone && !coversPick(facts)) {
-    lines.push(`Will pick ${label(snapshot.pick)} when it is your turn.`);
+  if (snapshot.pick.status === "pending" && !coversPick(facts)) {
+    lines.push(
+      `Will pick ${label(snapshot.pick.target)} when it is your turn.`,
+    );
   }
 
   return lines;
@@ -99,20 +101,20 @@ function waitSentence(
 
   const parts: string[] = [];
 
-  if (snapshot.queue && !snapshot.queued && !coversQueue(facts)) {
+  if (snapshot.queue === "pending" && !coversQueue(facts)) {
     parts.push("start the queue");
   }
 
-  if (snapshot.accept && !snapshot.accepted && !coversAccept(facts)) {
+  if (snapshot.accept === "pending" && !coversAccept(facts)) {
     parts.push("accept when it pops");
   }
 
-  if (snapshot.ban.length > 0 && !snapshot.banDone && !coversBan(facts)) {
-    parts.push(`ban ${label(snapshot.ban)}`);
+  if (snapshot.ban.status === "pending" && !coversBan(facts)) {
+    parts.push(`ban ${label(snapshot.ban.target)}`);
   }
 
-  if (snapshot.pick.length > 0 && !snapshot.pickDone && !coversPick(facts)) {
-    parts.push(`lock ${label(snapshot.pick)}`);
+  if (snapshot.pick.status === "pending" && !coversPick(facts)) {
+    parts.push(`lock ${label(snapshot.pick.target)}`);
   }
 
   if (parts.length === 0) {
@@ -123,123 +125,113 @@ function waitSentence(
 }
 
 function factLine(fact: LobbyFact): string {
-  if (fact.kind === "down") {
-    return "The League client is not running.";
-  }
+  switch (fact.kind) {
+    case "down":
+      return "The League client is not running.";
 
-  if (fact.kind === "cancelled") {
-    return "Cancelled the queue.";
-  }
+    case "cancelled":
+      return "Cancelled the queue.";
 
-  if (fact.kind === "no-lobby") {
-    return "Not in a lobby, so the queue did not start.";
-  }
+    case "no-lobby":
+      return "Not in a lobby, so the queue did not start.";
 
-  if (fact.kind === "queue-failed") {
-    return "The queue did not start.";
-  }
+    case "queue-failed":
+      return "The queue did not start.";
 
-  if (fact.kind === "queued") {
-    return fact.already ? "Already in queue." : "Started the queue.";
-  }
+    case "queued":
+      return fact.already ? "Already in queue." : "Started the queue.";
 
-  if (fact.kind === "accepted") {
-    return "Accepted the ready check.";
-  }
+    case "accepted":
+      return "Accepted the ready check.";
 
-  if (fact.kind === "accept-missed") {
-    return "The ready check is already over.";
-  }
+    case "accept-missed":
+      return "The ready check is already over.";
 
-  if (fact.kind === "banned") {
-    return `Banned ${label(fact.name)}.`;
-  }
+    case "banned":
+      return `Banned ${label(fact.name)}.`;
 
-  if (fact.kind === "picked") {
-    return `Locked ${label(fact.name)}.`;
-  }
+    case "picked":
+      return `Locked ${label(fact.name)}.`;
 
-  if (fact.kind === "ban-unknown" || fact.kind === "pick-unknown") {
-    return `No champion named ${label(fact.query)}.`;
-  }
+    case "ban-unknown":
+    case "pick-unknown":
+      return `No champion named ${label(fact.query)}.`;
 
-  if (fact.kind === "ban-failed") {
-    return `Could not ban ${label(fact.name)}.`;
-  }
+    case "ban-failed":
+      return `Could not ban ${label(fact.name)}.`;
 
-  if (fact.kind === "pick-failed") {
-    return `Could not lock ${label(fact.name)}.`;
-  }
+    case "pick-failed":
+      return `Could not lock ${label(fact.name)}.`;
 
-  if (fact.kind === "ban-skipped") {
-    return "This mode has no ban.";
-  }
+    case "ban-skipped":
+      return "This mode has no ban.";
 
-  if (fact.kind === "in-game") {
-    return "The match already started.";
-  }
+    case "in-game":
+      return "The match already started.";
 
-  return "The lobby is gone.";
+    case "gone":
+      return "The lobby is gone.";
+
+    default:
+      return assertNever(fact);
+  }
 }
 
 function factSentence(fact: LobbyFact): string {
-  if (fact.kind === "down") {
-    return "The client isn't running.";
-  }
+  switch (fact.kind) {
+    case "down":
+      return "The client isn't running.";
 
-  if (fact.kind === "cancelled") {
-    return "Queue's off.";
-  }
+    case "cancelled":
+      return "Queue's off.";
 
-  if (fact.kind === "no-lobby") {
-    return "You're not in a lobby.";
-  }
+    case "no-lobby":
+      return "You're not in a lobby.";
 
-  if (fact.kind === "queue-failed") {
-    return "The queue didn't start.";
-  }
+    case "queue-failed":
+      return "The queue didn't start.";
 
-  if (fact.kind === "queued") {
-    return fact.already ? "Already in queue." : "Queue's up.";
-  }
+    case "queued":
+      return fact.already ? "Already in queue." : "Queue's up.";
 
-  if (fact.kind === "accepted") {
-    return "Accepted.";
-  }
+    case "accepted":
+      return "Accepted.";
 
-  if (fact.kind === "accept-missed") {
-    return "The ready check is over.";
-  }
+    case "accept-missed":
+      return "The ready check is over.";
 
-  if (fact.kind === "banned") {
-    return `Banned ${label(fact.name)}.`;
-  }
+    case "banned":
+      return `Banned ${label(fact.name)}.`;
 
-  if (fact.kind === "picked") {
-    return `Locked ${label(fact.name)}.`;
-  }
+    case "picked":
+      return `Locked ${label(fact.name)}.`;
 
-  if (fact.kind === "ban-unknown" || fact.kind === "pick-unknown") {
-    return `I don't know ${label(fact.query)}.`;
-  }
+    case "ban-unknown":
+    case "pick-unknown":
+      return `I don't know ${label(fact.query)}.`;
 
-  if (fact.kind === "ban-failed") {
-    return `I couldn't ban ${label(fact.name)}.`;
-  }
+    case "ban-failed":
+      return `I couldn't ban ${label(fact.name)}.`;
 
-  if (fact.kind === "pick-failed") {
-    return `I couldn't lock ${label(fact.name)}.`;
-  }
+    case "pick-failed":
+      return `I couldn't lock ${label(fact.name)}.`;
 
-  if (fact.kind === "ban-skipped") {
-    return "No ban in this mode.";
-  }
+    case "ban-skipped":
+      return "No ban in this mode.";
 
-  if (fact.kind === "in-game") {
-    return "The match already started.";
-  }
+    case "in-game":
+      return "The match already started.";
 
-  return "The lobby's gone.";
+    case "gone":
+      return "The lobby's gone.";
+
+    default:
+      return assertNever(fact);
+  }
+}
+
+function assertNever(value: never): never {
+  throw new Error(`unexpected ${String(value)}`);
 }
 
 function suppressWait(facts: readonly LobbyFact[]): boolean {

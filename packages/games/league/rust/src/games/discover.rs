@@ -291,32 +291,35 @@ fn drain_bounded(mut reader: impl Read, limit: usize) -> Vec<u8> {
     kept
 }
 
+#[derive(Clone, Copy)]
+enum ArgScan {
+    Between,
+    Plain,
+    Quoted,
+}
+
 fn args_from_command_line(text: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut chars = text.chars().peekable();
-    let mut quoted = false;
-    let mut started = false;
+    let mut scan = ArgScan::Between;
 
     while let Some(ch) = chars.next() {
-        match ch {
-            ' ' | '\t' if !quoted => {
-                if started {
-                    args.push(std::mem::take(&mut current));
-                    started = false;
-                }
+        match (scan, ch) {
+            (ArgScan::Between, ' ' | '\t') => {}
+            (ArgScan::Plain, ' ' | '\t') => {
+                args.push(std::mem::take(&mut current));
+                scan = ArgScan::Between;
             }
-            '\\' => {
+            (ArgScan::Quoted, ' ' | '\t') => current.push(ch),
+            (_, '\\') => {
                 let mut slashes = 1;
-
                 while chars.peek() == Some(&'\\') {
                     chars.next();
                     slashes += 1;
                 }
-
                 if chars.peek() == Some(&'"') {
                     current.extend(std::iter::repeat_n('\\', slashes / 2));
-
                     if slashes % 2 == 1 {
                         chars.next();
                         current.push('"');
@@ -324,22 +327,24 @@ fn args_from_command_line(text: &str) -> Vec<String> {
                 } else {
                     current.extend(std::iter::repeat_n('\\', slashes));
                 }
-
-                started = true;
+                scan = match scan {
+                    ArgScan::Quoted => ArgScan::Quoted,
+                    ArgScan::Between | ArgScan::Plain => ArgScan::Plain,
+                };
             }
-            '"' => {
-                quoted = !quoted;
-                started = true;
-            }
-            other => {
+            (ArgScan::Quoted, '"') => scan = ArgScan::Plain,
+            (ArgScan::Between | ArgScan::Plain, '"') => scan = ArgScan::Quoted,
+            (ArgScan::Quoted, other) => current.push(other),
+            (ArgScan::Between | ArgScan::Plain, other) => {
                 current.push(other);
-                started = true;
+                scan = ArgScan::Plain;
             }
         }
     }
 
-    if started {
-        args.push(current);
+    match scan {
+        ArgScan::Plain | ArgScan::Quoted => args.push(current),
+        ArgScan::Between => {}
     }
 
     args

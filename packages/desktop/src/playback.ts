@@ -15,9 +15,41 @@ export type Frame = {
 
 const hearers = new Set<(frame: Frame) => void>();
 
-let latest = restFrame();
-let generation = 0;
-let activeStop: (() => void) | undefined;
+type PlaybackState =
+  | { readonly status: "idle"; readonly generation: number }
+  | {
+      readonly status: "opening";
+      readonly generation: number;
+      readonly context: AudioContext;
+    }
+  | {
+      readonly status: "playing";
+      readonly generation: number;
+      readonly stop: () => void;
+    };
+
+type SettleState = "pending" | "settled";
+
+type DeviceClaim =
+  | { readonly status: "none" }
+  | { readonly status: "open"; readonly context: AudioContext };
+
+let playback: PlaybackState = { status: "idle", generation: 0 };
+let shown = restFrame();
+
+function isCurrent(mine: number): boolean {
+  return playback.generation === mine;
+}
+
+function claimPlayback(): number {
+  const mine = playback.generation + 1;
+  const previous = playback.status === "playing" ? playback.stop : undefined;
+
+  playback = { status: "idle", generation: mine };
+  previous?.();
+
+  return mine;
+}
 
 export function heardAt(
   startedAt: number,
@@ -76,7 +108,7 @@ export function amplitudeAt(
 
 export function subscribePlayback(hear: (frame: Frame) => void): () => void {
   hearers.add(hear);
-  hear(latest);
+  hear(shown);
 
   return () => {
     hearers.delete(hear);
@@ -84,10 +116,9 @@ export function subscribePlayback(hear: (frame: Frame) => void): () => void {
 }
 
 export function stopPlayback(): void {
-  generation += 1;
-  const stop = activeStop;
+  const stop = playback.status === "playing" ? playback.stop : undefined;
 
-  activeStop = undefined;
+  playback = { status: "idle", generation: playback.generation + 1 };
   stop?.();
   publish(restFrame());
 }
@@ -105,34 +136,54 @@ export async function playSpeech(
     return;
   }
 
-  const mine = generation + 1;
-  generation = mine;
-  const previous = activeStop;
-  activeStop = undefined;
-  previous?.();
+  const mine = claimPlayback();
 
   const onAbort = () => {
-    if (mine === generation) {
+    if (isCurrent(mine)) {
       stopPlayback();
     }
   };
 
   signal?.addEventListener("abort", onAbort, { once: true });
 
-  const held: Held = { context: undefined };
+  let claim: DeviceClaim = { status: "none" };
+
+  const own = (context: AudioContext) => {
+    claim = { status: "open", context };
+
+    if (isCurrent(mine)) {
+      playback = { status: "opening", generation: mine, context };
+    }
+  };
+
+  const releaseDevice = async () => {
+    if (claim.status !== "open") {
+      return;
+    }
+
+    const context = claim.context;
+
+    claim = { status: "none" };
+
+    if (playback.status === "opening" && playback.context === context) {
+      playback = { status: "idle", generation: playback.generation };
+    }
+
+    await closeContext(context);
+  };
 
   try {
     const opened = await firstReady(
-      openDevice(bytes, mine, held, signal),
+      openDevice(bytes, mine, own, signal),
       limit,
       signal,
     );
 
     if (opened === undefined) {
-      await releaseHeld(held);
+      await releaseDevice();
       throwIfCancelled(signal);
 
-      if (mine !== generation) {
+      if (!isCurrent(mine)) {
         return;
       }
 
@@ -149,7 +200,7 @@ export async function playSpeech(
     await playBuffer(opened.context, opened.audio, mine);
     throwIfCancelled(signal);
   } catch (error) {
-    if (mine === generation) {
+    if (isCurrent(mine)) {
       publish(restFrame());
     }
 
@@ -160,33 +211,14 @@ export async function playSpeech(
     throw new Error(playbackFailed);
   } finally {
     signal?.removeEventListener("abort", onAbort);
-
-    if (held.context !== undefined) {
-      const context = held.context;
-      held.context = undefined;
-      await closeContext(context);
-    }
+    await releaseDevice();
   }
 }
-
-type Held = {
-  context: AudioContext | undefined;
-};
 
 type Opened = {
   context: AudioContext;
   audio: AudioBuffer;
 };
-
-async function releaseHeld(held: Held): Promise<void> {
-  const context = held.context;
-
-  held.context = undefined;
-
-  if (context !== undefined) {
-    await closeContext(context);
-  }
-}
 
 function firstReady<T>(
   pending: Promise<T>,
@@ -194,14 +226,14 @@ function firstReady<T>(
   signal: AbortSignal | undefined,
 ): Promise<T | undefined> {
   return new Promise((resolve, reject) => {
-    let settled = false;
+    let settle: SettleState = "pending";
 
     const finish = (run: () => void) => {
-      if (settled) {
+      if (settle === "settled") {
         return;
       }
 
-      settled = true;
+      settle = "settled";
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
       run();
@@ -243,23 +275,23 @@ function firstReady<T>(
 async function openDevice(
   bytes: Uint8Array,
   mine: number,
-  held: Held,
+  own: (context: AudioContext) => void,
   signal: AbortSignal | undefined,
 ): Promise<Opened | "stale"> {
   const context = new AudioContext();
 
-  held.context = context;
+  own(context);
   await resumeContext(context);
   throwIfCancelled(signal);
 
-  if (mine !== generation) {
+  if (!isCurrent(mine)) {
     return "stale";
   }
 
   const audio = await context.decodeAudioData(copiedBytes(bytes));
   throwIfCancelled(signal);
 
-  if (mine !== generation) {
+  if (!isCurrent(mine)) {
     return "stale";
   }
 
@@ -267,7 +299,7 @@ async function openDevice(
 }
 
 function playClip(bytes: Uint8Array, mine: number): Promise<void> {
-  if (mine !== generation) {
+  if (!isCurrent(mine)) {
     return Promise.resolve();
   }
 
@@ -278,22 +310,26 @@ function playClip(bytes: Uint8Array, mine: number): Promise<void> {
   const audio = new Audio(url);
 
   return new Promise((resolve, reject) => {
-    let settled = false;
+    let settle: SettleState = "pending";
 
     const finish = (failed: boolean) => {
-      if (settled) {
+      if (settle === "settled") {
         return;
       }
 
-      settled = true;
+      settle = "settled";
 
-      if (activeStop === stop) {
-        activeStop = undefined;
+      if (
+        playback.status === "playing" &&
+        playback.stop === stop &&
+        playback.generation === mine
+      ) {
+        playback = { status: "idle", generation: mine };
       }
 
       URL.revokeObjectURL(url);
 
-      if (mine === generation) {
+      if (isCurrent(mine)) {
         publish(restFrame());
       }
 
@@ -311,7 +347,10 @@ function playClip(bytes: Uint8Array, mine: number): Promise<void> {
       finish(false);
     };
 
-    activeStop = stop;
+    if (isCurrent(mine)) {
+      playback = { status: "playing", generation: mine, stop };
+    }
+
     audio.addEventListener("ended", () => {
       finish(false);
     });
@@ -326,7 +365,7 @@ function playClip(bytes: Uint8Array, mine: number): Promise<void> {
       },
     );
 
-    if (!settled && mine === generation) {
+    if (settle === "pending" && isCurrent(mine)) {
       publish({
         live: true,
         samples: new Float32Array(),
@@ -348,7 +387,7 @@ function isCancelled(value: unknown): value is Error {
 }
 
 function publish(frame: Frame): void {
-  latest = frame;
+  shown = frame;
 
   for (const hear of hearers) {
     hear(frame);
@@ -409,7 +448,7 @@ function playBuffer(
   return new Promise((resolve, reject) => {
     const source = context.createBufferSource();
     let frameId: number | undefined;
-    let settled = false;
+    let settle: SettleState = "pending";
 
     const stopClock = () => {
       if (frameId === undefined) {
@@ -421,17 +460,17 @@ function playBuffer(
     };
 
     const finish = (failed: boolean) => {
-      if (settled) {
+      if (settle === "settled") {
         return;
       }
 
-      settled = true;
+      settle = "settled";
       stopClock();
       source.onended = null;
       source.disconnect();
 
-      if (mine === generation) {
-        activeStop = undefined;
+      if (isCurrent(mine)) {
+        playback = { status: "idle", generation: mine };
         publish(restFrame());
       }
 
@@ -452,7 +491,9 @@ function playBuffer(
       }
     };
 
-    activeStop = stop;
+    if (isCurrent(mine)) {
+      playback = { status: "playing", generation: mine, stop };
+    }
 
     source.onended = () => {
       finish(false);
@@ -469,7 +510,7 @@ function playBuffer(
       source.start();
 
       const tick = () => {
-        if (settled || mine !== generation) {
+        if (settle === "settled" || !isCurrent(mine)) {
           return;
         }
 
@@ -494,24 +535,24 @@ function resumeContext(context: AudioContext): Promise<void> {
   }
 
   return new Promise((resolve, reject) => {
-    let settled = false;
+    let settle: SettleState = "pending";
     let frames = 0;
 
     const succeed = () => {
-      if (settled) {
+      if (settle === "settled") {
         return;
       }
 
-      settled = true;
+      settle = "settled";
       resolve();
     };
 
     const fail = () => {
-      if (settled) {
+      if (settle === "settled") {
         return;
       }
 
-      settled = true;
+      settle = "settled";
       reject(new Error(playbackFailed));
     };
 
@@ -531,7 +572,7 @@ function resumeContext(context: AudioContext): Promise<void> {
     );
 
     const watch = () => {
-      if (settled) {
+      if (settle === "settled") {
         return;
       }
 

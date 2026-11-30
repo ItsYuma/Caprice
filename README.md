@@ -2,54 +2,102 @@
 
 > "Hey, little baby. Wake up. Your computer has a girl in it now."
 
-Caprice is an all-in-one local virtual assistant inspired by Capri from _Cyberpunk: Edgerunners 2_. She runs in the system tray, listens on a global shortcut, speaks back, calls computer tools, and reads or drives an open League of Legends client.
+A local-first desktop voice companion inspired by Capri from _Cyberpunk: Edgerunners 2_. She lives in your system tray with zero window clutter, listens on a global hotkey from any app, streams local speech recognition, calls computer and game tools, and talks back with a live-processed voice.
 
-The prompts and the four-call turn loop target small local chat models at 2B and 4B parameters. You can choose a plain-text `call <name> <input>` line or native function calls. This repository focuses on package architecture, process boundaries, and feature design rather than polished implementation quality.
+Built from the ground up for **small local models (2B–4B)**, strict process boundaries, and explicit state machines across both TypeScript and Rust.
 
-## Install and run
+---
 
-On Linux and macOS, write `config.json` and start the app:
+## What she does
+
+- **Zero-chrome tray presence**: No floating overlay fighting your games or editor. Hold `Alt+Space` or `Ctrl+Space` from anywhere to talk, release to send, press `Escape` to cut her off.
+- **In-process streaming STT**: Loads a local **Parakeet 0.6B GGUF** directly inside the Rust shell via `transcribe-cpp` and streams audio while you hold the key—releasing only finalizes the tail.
+- **Built for small local LLMs**: Four-step `ToolLoopAgent` supporting both a lightweight plain-text `call <name> <input>` protocol and native function calling, plus optional **MCP servers** (HTTP, SSE, or stdio).
+- **Styled voice replies**: Synthesizes replies and runs real-time browser DSP (`radioReply`: +2 semitones without speeding up, dual echo, 80 Hz tremolo) before playback.
+- **Live League of Legends companion**: Automatically detects an open client on `127.0.0.1`, heckles kills, deaths, objectives, and match results while you are idle, and takes spoken lobby orders to queue, accept, ban, or pick champions.
+
+## How a turn flows
+
+```mermaid
+flowchart LR
+  HotKey["Alt+Space / Ctrl+Space\n(global hook)"] --> Mic["Rust Shell\ncpal + Parakeet GGUF\n(or HTTP STT)"]
+  Mic -->|transcript| Turn["TypeScript Session\nToolLoopAgent (≤ 4 calls)"]
+  Turn <-->|HTTP / Ollama| Brain["Local Chat LLM\n(2B–4B, e.g. Poodle)"]
+  Turn <-->|MCP / loopback| Tools["MCP & League Tools\n(live match + LCU)"]
+  Turn -->|reply text| TTS["TTS Endpoint\n(e.g. Kokoro HTTP)"]
+  TTS -->|audio bytes| DSP["Web Audio DSP\nradioReply + playback"]
+```
+
+- **TypeScript** (`@caprice/core`, `@caprice/voice`, `@caprice/desktop`, `@caprice/league`) owns conversation state, tool execution, game followers, and audio DSP.
+- **Rust** (`packages/desktop/src-tauri`, `packages/games/league/rust`) owns the system tray, global key hook, microphone capture, in-process Parakeet weights, credential storage, managed `ollama serve`, and loopback League requests.
+
+## Model stack
+
+Caprice hardcodes no host, port, or model path. Here is the setup she was built around and why (see [Models tried](docs/model-comparison.md) for the full comparison):
+
+| Role            | Engine / Model                                                             | How it runs                                                         |
+| --------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| **Brain / LLM** | Any OpenAI-compatible 2B–4B model (tested mainly with **Underdog Poodle**) | External HTTP endpoint or managed `ollama serve` child              |
+| **STT**         | **Parakeet** (unified English 0.6B GGUF) or `http`                         | Loaded in-process in Rust via `transcribe-cpp` (streams while held) |
+| **TTS**         | `http` (e.g. **Kokoro** server); `piper` & `kokoro` local slots reserved   | Rust POSTs text, browser applies `radioReply` DSP and plays audio   |
+
+## Quick start
+
+### Linux & macOS
 
 ```sh
 scripts/install.sh --model-url http://your-brain/v1/chat/completions --model your-model
 bun run dev
 ```
 
-On Windows, run `scripts\install.ps1` with the same flags:
+### Windows
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1 --model-url http://your-brain/v1/chat/completions --model your-model
 bun run dev
 ```
 
-`scripts\install.ps1` installs the Visual C++ build tools. `bun run dev` puts `%USERPROFILE%\.cargo\bin` on `PATH`. Both install scripts write `config.json` in your data directory. That directory is `~/.local/share/caprice` on Linux, `~/Library/Application Support/caprice` on macOS, and `%LOCALAPPDATA%\caprice` on Windows. Models live in that directory's `models` folder. `bun run dev` loads unset environment variables from `config.json`. The first launch compiles the Rust shell. `--voice` is an optional HTTP voice.
+<details>
+<summary>Install details, Windows releases, and RHEL/Rocky/AlmaLinux notes</summary>
 
-A tag `v1.2.3` publishes `Caprice_1.2.3_x64-setup.exe` and `Caprice_1.2.3_x64_en-US.msi` on that GitHub release. The setup installs for the current user. The MSI installs for the machine. Neither file is signed. Settings writes the same `config.json`. The packages do not include a model endpoint.
+- Both install scripts write `config.json` to your app data directory (`~/.local/share/caprice` on Linux, `~/Library/Application Support/caprice` on macOS, `%LOCALAPPDATA%\caprice` on Windows). Local models live in the `models/` subfolder.
+- `bun run dev` fills unset `CAPRICE_*` variables from `config.json` and compiles the Rust shell on first launch. On Windows, `scripts\install.ps1` installs Visual C++ build tools and `bun run dev` adds `%USERPROFILE%\.cargo\bin` to `PATH`.
+- Pushing a `v1.2.3` tag publishes unsigned `Caprice_1.2.3_x64-setup.exe` (per-user) and `Caprice_1.2.3_x64_en-US.msi` (per-machine) installers on GitHub Releases.
+- On Rocky Linux 9, RHEL 9, and AlmaLinux 9 (which ship WebKitGTK 4.0 while Tauri links 4.1), `scripts/install.sh` sets up a Fedora `caprice` distrobox container and `bun run dev` enters it automatically.
 
-Rocky Linux 9, RHEL 9, and AlmaLinux 9 ship WebKitGTK 4.0, while the window links WebKitGTK 4.1. On those distributions, `scripts/install.sh` creates a Fedora container named `caprice` and `bun run dev` enters that container.
+</details>
 
-## Talk and play
+## Controls
 
-Caprice keeps the presence window off the work area and puts an icon in the system tray. The tray menu is Settings, Stop, and Quit. Hold Alt+Space or Ctrl+Space from any app to record, then release to send. Press Escape or choose Stop to end the current turn. The app keeps the last 20 lines in `localStorage` across launches and shows no transcript on screen.
+| Action                  | How                                                                                                                                                 |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Talk**                | Hold `Alt+Space` or `Ctrl+Space` (configurable in Settings), speak, and release. In `vad` mode, 800 ms of silence ends the utterance automatically. |
+| **Interrupt / Cancel**  | Press `Escape` or choose **Stop** from the tray menu to abort capture, the LLM request, synthesis, and playback.                                    |
+| **Configure**           | Open **Settings** from the system tray icon to change endpoints, local model folder, talk chord, recording mode, and enabled games.                 |
+| **League lobby orders** | Say things like queue, cancel, accept, ban, or pick—Caprice drives the local client and tracks follow-up lobby steps automatically.                 |
 
-When League of Legends is open on the same machine, Caprice reads `/liveclientdata/allgamedata` and comments on kills, deaths, objectives, and match results while you are idle. You can also speak lobby commands to queue, cancel, accept a ready check, ban, or pick a champion.
+The last 20 conversation lines persist in `localStorage` across launches without putting a transcript box on screen.
 
 ## Configuration
 
-Caprice hardcodes no host, port, or model path. Set `CAPRICE_MODEL_URL` and `CAPRICE_MODEL` before launch, or save them with the install script. Configure these environment variables to choose your chat and speech backends:
+Set via the install script, the tray **Settings** window, or environment variables:
 
-- `CAPRICE_MODEL_URL` and `CAPRICE_MODEL` set the chat completions URL and the model name. `CAPRICE_MODEL_PROTOCOL` selects `text` by default for the single-line `call` convention, or `native` for registered function tools.
-- `CAPRICE_STT_ENGINE` and `CAPRICE_STT_MODEL` select speech input. An empty engine or `parakeet` streams a Parakeet GGUF while you hold the talk chord. `http` posts the whole clip on release and needs `CAPRICE_STT_URL`. `bark`, `bark-stream`, and `onnx` are retired.
-- `CAPRICE_TTS_ENGINE` selects spoken replies. An empty engine or `http` posts to `CAPRICE_TTS_URL` with `CAPRICE_TTS_MODEL`. `piper` and `kokoro` can be selected and are not loaded yet.
-
-The tray opens Settings for the model directory, the provider, and the talk chord.
+| Variable                                                     | Purpose                                                                                                                      |
+| ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| `CAPRICE_MODEL_URL`, `CAPRICE_MODEL`                         | Chat completions endpoint and model name (required)                                                                          |
+| `CAPRICE_MODEL_API_KEY`                                      | Optional bearer token                                                                                                        |
+| `CAPRICE_MODEL_PROTOCOL`                                     | `text` (default single-line `call` convention) or `native` (function tools)                                                  |
+| `CAPRICE_MODEL_RUNTIME`                                      | `external` (default) or `ollama` (with `CAPRICE_MODEL_EXECUTABLE`)                                                           |
+| `CAPRICE_STT_ENGINE`, `CAPRICE_STT_MODEL`                    | `parakeet` (default, path to GGUF) or `http` (with `CAPRICE_STT_URL`)                                                        |
+| `CAPRICE_TTS_ENGINE`, `CAPRICE_TTS_URL`, `CAPRICE_TTS_MODEL` | `http` (default), optional `CAPRICE_TTS_VOICE` & `CAPRICE_TTS_API_KEY` (`piper`/`kokoro` selectable, not yet loaded locally) |
+| `CAPRICE_MCP`                                                | Optional JSON list of MCP servers (HTTP, SSE, or stdio)                                                                      |
 
 ## Documentation
 
-Read the project documents for rules, architecture, and roadmap details:
-
-- [Workspace rules, commands, and environment variables](AGENTS.md)
-- [Package boundaries and turn architecture](docs/architecture.md)
-- [Technical direction notes](docs/technical-directions/)
-- [Character voice and boundaries](CAPRI.md)
-- [Milestone order](MILESTONES.md)
+- [Architecture & explicit state machines](docs/architecture.md) — package boundaries, Rust/TS split, and the full state machine catalog
+- [Models & orchestration](docs/models-and-orchestration.md) — process-boundary, sequence, follower, and state diagrams
+- [Models tried](docs/model-comparison.md) — comparison of Poodle, Bark → Parakeet, and Woof → Kokoro
+- [Technical directions](docs/technical-directions/) — concise decision records
+- [Workspace guide](AGENTS.md) — commands, layout, and contributor rules
+- [Character guide](CAPRI.md) — voice and boundaries
+- [Milestones](MILESTONES.md) — roadmap

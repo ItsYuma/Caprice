@@ -6,19 +6,14 @@ import {
   type TranscriptEvent,
 } from "@caprice/core";
 
+import { isArray, isPlainObject, readString, type JsonRecord } from "./json.ts";
+
 export type ThreadStore = {
   getItem: (key: string) => string | null;
   setItem: (key: string, value: string) => void;
 };
 
 const threadKey = "caprice.thread";
-
-type JsonRecord = {
-  readonly [key: string]: JsonValue;
-};
-
-type JsonValue =
-  string | number | boolean | null | JsonRecord | readonly JsonValue[];
 
 export function readThread(store: ThreadStore): TranscriptEvent[] {
   const raw = readRaw(store);
@@ -35,7 +30,7 @@ export function readThread(store: ThreadStore): TranscriptEvent[] {
     return [];
   }
 
-  if (!Array.isArray(parsed)) {
+  if (!isArray(parsed)) {
     return [];
   }
 
@@ -119,22 +114,4 @@ function readEvent(value: JsonRecord): TranscriptEvent | undefined {
   }
 
   return undefined;
-}
-
-function readString(value: JsonRecord, key: string): string | undefined {
-  for (const [name, field] of Object.entries(value)) {
-    if (name === key && isString(field)) {
-      return field;
-    }
-  }
-
-  return undefined;
-}
-
-function isString(value: JsonValue): value is string {
-  return Object.prototype.toString.call(value) === "[object String]";
-}
-
-function isPlainObject(value: unknown): value is JsonRecord {
-  return Object.prototype.toString.call(value) === "[object Object]";
 }

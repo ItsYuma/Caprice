@@ -2,10 +2,7 @@ use std::time::{Duration, Instant};
 
 use handy_keys::{Hotkey, HotkeyState, Key, Modifiers};
 
-use super::{
-    mature, note_press, note_release, poll_wait, talk_edge, talk_hotkey, DownChord, TALK_HOLD,
-    TALK_POLL, TALK_PRESS, TALK_RELEASE,
-};
+use super::{talk_edge, talk_hotkey, ChordState, TALK_HOLD, TALK_POLL, TALK_PRESS, TALK_RELEASE};
 
 #[test]
 fn the_talk_chords_parse() {
@@ -30,46 +27,40 @@ fn a_talk_hold_is_press_then_release() {
 #[test]
 fn a_tap_does_not_start_and_a_hold_does() {
     let start = Instant::now();
-    let mut down = None;
+    let mut chord = ChordState::Idle;
 
-    note_press(&mut down, 1, start);
-    note_press(&mut down, 2, start);
-    assert_eq!(down.as_ref().map(|chord| chord.id), Some(1));
-    assert!(!note_release(&mut down, 2));
-    assert!(!note_release(&mut down, 1));
-    assert!(down.is_none());
+    chord.press(1, start);
+    chord.press(2, start);
+    assert!(matches!(chord, ChordState::Arming { id: 1, .. }));
+    assert!(!chord.release(2));
+    assert!(matches!(chord, ChordState::Arming { id: 1, .. }));
+    assert!(!chord.release(1));
+    assert!(matches!(chord, ChordState::Idle));
 
-    note_press(&mut down, 1, start);
-    assert!(!mature(
-        &mut down,
-        start + Duration::from_millis(199),
-        TALK_HOLD
-    ));
-    assert!(mature(&mut down, start + TALK_HOLD, TALK_HOLD));
-    assert!(!mature(&mut down, start + TALK_HOLD, TALK_HOLD));
-    assert!(note_release(&mut down, 1));
-    assert!(down.is_none());
+    chord.press(1, start);
+    assert!(!chord.mature(start + Duration::from_millis(199), TALK_HOLD));
+    assert!(matches!(chord, ChordState::Arming { id: 1, .. }));
+    assert!(chord.mature(start + TALK_HOLD, TALK_HOLD));
+    assert!(matches!(chord, ChordState::Held { id: 1 }));
+    assert!(!chord.mature(start + TALK_HOLD, TALK_HOLD));
+    assert!(chord.release(1));
+    assert!(matches!(chord, ChordState::Idle));
 }
 
 #[test]
 fn the_hold_wait_shrinks_as_the_chord_matures() {
     let start = Instant::now();
-    let waiting = DownChord {
-        id: 1,
-        at: start,
-        live: false,
+    let waiting = ChordState::Arming {
+        id: 1u32,
+        since: start,
     };
-    let live = DownChord {
-        id: 1,
-        at: start,
-        live: true,
-    };
+    let live = ChordState::Held { id: 1u32 };
 
-    assert_eq!(poll_wait::<u32>(None, start), TALK_POLL);
-    assert_eq!(poll_wait(Some(&live), start), TALK_POLL);
+    assert_eq!(ChordState::<u32>::Idle.poll_wait(start), TALK_POLL);
+    assert_eq!(live.poll_wait(start), TALK_POLL);
     assert_eq!(
-        poll_wait(Some(&waiting), start + Duration::from_millis(195)),
+        waiting.poll_wait(start + Duration::from_millis(195)),
         Duration::from_millis(5)
     );
-    assert_eq!(poll_wait(Some(&waiting), start), TALK_POLL);
+    assert_eq!(waiting.poll_wait(start), TALK_POLL);
 }

@@ -1,7 +1,13 @@
 import { expect, test } from "bun:test";
 
 import type { LiveEvent, LiveMatch, LivePlayer } from "./liveMatch.ts";
-import { freshWatch, markNoted, stepWatch, type Watch } from "./matchWatch.ts";
+import {
+  freshWatch,
+  isInMatch,
+  markNoted,
+  stepWatch,
+  type Watch,
+} from "./matchWatch.ts";
 
 test("an early match starts, and a late one does not replay", () => {
   const started = stepWatch(
@@ -10,7 +16,9 @@ test("an early match starts, and a late one does not replay", () => {
   );
 
   expect(started.remark).toEqual({ kind: "started", champion: "Ahri" });
-  expect(started.watch.inMatch).toBe(true);
+  expect(started.watch.status).toBe("primed");
+  expect(isInMatch(started.watch)).toBe(true);
+  expect(primedWatch(started.watch).phase).toBe("active");
 
   const late = stepWatch(
     freshWatch(),
@@ -23,9 +31,10 @@ test("an early match starts, and a late one does not replay", () => {
   );
 
   expect(late.remark).toBeUndefined();
-  expect(late.watch.lastEventId).toBe(4);
-  expect(late.watch.noted).toContain("feeding:draven");
-  expect(late.watch.killsAtDeath).toBe(4);
+  expect(primedWatch(late.watch).lastEventId).toBe(4);
+  expect(primedWatch(late.watch).noted).toContain("feeding:draven");
+  expect(primedWatch(late.watch).killsAtDeath).toBe(4);
+  expect(primedWatch(late.watch).phase).toBe("active");
 
   const again = stepWatch(
     late.watch,
@@ -42,7 +51,7 @@ test("rift objectives wait until they can exist", () => {
   );
 
   expect(early.remark).toBeUndefined();
-  expect(early.watch.lastEventId).toBe(2);
+  expect(primedWatch(early.watch).lastEventId).toBe(2);
 
   const dragonOk = stepWatch(
     early.watch,
@@ -248,8 +257,8 @@ test("a streak is counted forward, then shut down", () => {
     streak: 3,
     killer: "Draven",
   });
-  expect(down.watch.announcedStreak).toBe(0);
-  expect(down.watch.killsAtDeath).toBe(3);
+  expect(primedWatch(down.watch).announcedStreak).toBe(0);
+  expect(primedWatch(down.watch).killsAtDeath).toBe(3);
 });
 
 test("a score change waits one poll for the event name", () => {
@@ -257,7 +266,8 @@ test("a score change waits one poll for the event name", () => {
   const pending = stepWatch(armed.watch, rift(you({ deaths: 1 }), [], 12));
 
   expect(pending.remark).toBeUndefined();
-  expect(pending.watch.pendingDeath).toBe(true);
+  expect(primedWatch(pending.watch).deathLag).toBe("pending");
+  expect(primedWatch(pending.watch).killLag).toBe("none");
 
   const named = stepWatch(
     pending.watch,
@@ -292,7 +302,8 @@ test("a new game replaces the old one, and the result is not repeated", () => {
   );
 
   expect(ended.remark).toEqual({ kind: "ended", win: true });
-  expect(ended.watch.inMatch).toBe(false);
+  expect(isInMatch(ended.watch)).toBe(false);
+  expect(primedWatch(ended.watch).phase).toBe("ended");
 
   const scoreboard = stepWatch(
     ended.watch,
@@ -304,7 +315,8 @@ test("a new game replaces the old one, and the result is not repeated", () => {
   );
 
   expect(scoreboard.remark).toBeUndefined();
-  expect(scoreboard.watch.inMatch).toBe(false);
+  expect(isInMatch(scoreboard.watch)).toBe(false);
+  expect(primedWatch(scoreboard.watch).phase).toBe("ended");
 
   const next = stepWatch(
     scoreboard.watch,
@@ -325,7 +337,7 @@ test("an event from the future is ignored", () => {
   );
 
   expect(step.remark).toBeUndefined();
-  expect(step.watch.lastEventId).toBe(1);
+  expect(primedWatch(step.watch).lastEventId).toBe(1);
 });
 
 test("someone fed is said once, after they have had time to do it", () => {
@@ -347,7 +359,7 @@ test("someone fed is said once, after they have had time to do it", () => {
     tone: "feeding",
     ally: false,
   });
-  expect(noted.watch.noted).toEqual([]);
+  expect(primedWatch(noted.watch).noted).toEqual([]);
 
   const marked = markNoted(
     noted.watch,
@@ -361,6 +373,14 @@ test("someone fed is said once, after they have had time to do it", () => {
 
   expect(again.remark).toBeUndefined();
 });
+
+function primedWatch(watch: Watch) {
+  if (watch.status !== "primed") {
+    throw new Error(watch.status);
+  }
+
+  return watch;
+}
 
 function arm(): Watch {
   return stepWatch(freshWatch(), rift(you(), [], 5)).watch;

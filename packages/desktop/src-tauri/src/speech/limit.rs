@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub(super) const STT_DEADLINE_MS: u64 = 180_000;
@@ -23,23 +24,43 @@ pub(super) fn tts_deadline() -> Result<Duration, String> {
 }
 
 pub(super) fn duration_ms(name: &str, default_ms: u64) -> Result<Duration, String> {
-    match std::env::var(name) {
-        Err(_) => Ok(Duration::from_millis(default_ms)),
-        Ok(raw) => parse_ms(name, raw.trim(), default_ms),
-    }
+    crate::settings::duration_ms(name, default_ms).map(|(deadline, _)| deadline)
 }
 
-fn parse_ms(name: &str, raw: &str, default_ms: u64) -> Result<Duration, String> {
-    if raw.is_empty() {
-        return Ok(Duration::from_millis(default_ms));
+pub(super) fn http_client() -> Result<reqwest::Client, String> {
+    static SHARED: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .build()
+                .map_err(|err| err.to_string())
+        })
+        .clone()
+}
+
+pub(super) async fn read_body(
+    mut response: reqwest::Response,
+    limit: usize,
+    show: impl Fn(reqwest::Error) -> String,
+) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > limit as u64)
+    {
+        return Err("speech reply is too large".to_string());
     }
-    let ms: u64 = raw
-        .parse()
-        .map_err(|_| format!("{name} is not a whole number of milliseconds"))?;
-    if ms == 0 {
-        return Err(format!("{name} is not a whole number of milliseconds"));
+
+    let mut body = Vec::new();
+
+    while let Some(chunk) = response.chunk().await.map_err(&show)? {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err("speech reply is too large".to_string());
+        }
+
+        body.extend_from_slice(&chunk);
     }
-    Ok(Duration::from_millis(ms))
+
+    Ok(body)
 }
 
 #[cfg(test)]

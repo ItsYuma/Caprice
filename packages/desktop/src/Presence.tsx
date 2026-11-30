@@ -106,15 +106,17 @@ export function Presence(props: PresenceProps) {
 }
 
 function presenceStatus(mode: PresenceMode, step: string): string {
-  if (mode === "listening") {
-    return "[LISTENING...]";
+  switch (mode) {
+    case "listening":
+      return "[LISTENING...]";
+    case "thinking":
+      return step.length > 0 ? `[${step.toUpperCase()}...]` : "[PROCESSING...]";
+    case "speaking":
+    case "idle":
+      return "";
+    default:
+      return unexpectedMode(mode);
   }
-
-  if (mode === "thinking") {
-    return step.length > 0 ? `[${step.toUpperCase()}...]` : "[PROCESSING...]";
-  }
-
-  return "";
 }
 
 function Thinking() {
@@ -167,32 +169,33 @@ export function wavePhase(mode: PresenceMode, now: number): number {
     return 0;
   }
 
-  const pace =
-    mode === "speaking"
-      ? 140
-      : mode === "listening"
-        ? 220
-        : mode === "thinking"
-          ? 640
-          : 1100;
-
-  return now / pace;
+  switch (mode) {
+    case "speaking":
+      return now / 140;
+    case "listening":
+      return now / 220;
+    case "thinking":
+      return now / 640;
+    case "idle":
+      return now / 1100;
+    default:
+      return unexpectedMode(mode);
+  }
 }
 
 export function sineAmplitude(mode: PresenceMode, frame: Frame): number {
-  if (mode === "speaking") {
-    return amplitudeAt(frame.samples, frame.rate, frame.heard);
+  switch (mode) {
+    case "speaking":
+      return amplitudeAt(frame.samples, frame.rate, frame.heard);
+    case "listening":
+      return 0.42;
+    case "thinking":
+      return 0.18;
+    case "idle":
+      return 0.07;
+    default:
+      return unexpectedMode(mode);
   }
-
-  if (mode === "listening") {
-    return 0.42;
-  }
-
-  if (mode === "thinking") {
-    return 0.18;
-  }
-
-  return 0.07;
 }
 
 export function sineOffset(
@@ -233,7 +236,7 @@ export function drawWave(
 
   context.clearRect(0, 0, width, height);
   const mid = height / 2;
-  const level = amplitude > 1 ? 1 : amplitude < 0 ? 0 : amplitude;
+  const level = waveLevel(amplitude);
   const reach = mid * 0.82 * level;
   const steps = width > 240 ? 240 : Math.floor(width);
 
@@ -256,12 +259,33 @@ export function drawWave(
   context.stroke();
 }
 
-function waveColor(mode: PresenceMode): string {
-  if (mode === "idle") {
-    return "#5c6b7a";
+function waveLevel(amplitude: number): number {
+  if (amplitude > 1) {
+    return 1;
   }
 
-  return "#00f0ff";
+  if (amplitude < 0) {
+    return 0;
+  }
+
+  return amplitude;
+}
+
+function waveColor(mode: PresenceMode): string {
+  switch (mode) {
+    case "idle":
+      return "#5c6b7a";
+    case "listening":
+    case "thinking":
+    case "speaking":
+      return "#00f0ff";
+    default:
+      return unexpectedMode(mode);
+  }
+}
+
+function unexpectedMode(mode: never): never {
+  throw new Error(`unexpected presence mode ${String(mode)}`);
 }
 
 function resting(): Frame {

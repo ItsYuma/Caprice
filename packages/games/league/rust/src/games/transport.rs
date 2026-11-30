@@ -1,10 +1,12 @@
+use std::sync::OnceLock;
 use std::time::Duration;
 
 const BODY_LIMIT: usize = 4_000_000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 
 pub(crate) fn insecure_local() -> Result<reqwest::Client, String> {
-    local_client(REQUEST_TIMEOUT)
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT.get_or_init(|| local_client(REQUEST_TIMEOUT)).clone()
 }
 
 fn local_client(timeout: Duration) -> Result<reqwest::Client, String> {

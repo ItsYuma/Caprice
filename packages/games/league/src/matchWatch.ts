@@ -55,24 +55,32 @@ export type Remark =
       tone: PlayerTone;
     };
 
-export type Watch = {
-  primed: boolean;
-  inMatch: boolean;
-  lastEventId: number;
-  lastGameTime: number;
-  lastKills: number;
-  lastDeaths: number;
-  killsAtDeath: number;
-  announcedStreak: number;
-  pendingKill: boolean;
-  pendingDeath: boolean;
-  noted: readonly string[];
-};
+export type ScoreLag = "none" | "pending";
+
+export type MatchPhase = "active" | "ended";
+
+export type Watch =
+  | { readonly status: "unprimed" }
+  | {
+      readonly status: "primed";
+      readonly phase: MatchPhase;
+      readonly lastEventId: number;
+      readonly lastGameTime: number;
+      readonly lastKills: number;
+      readonly lastDeaths: number;
+      readonly killsAtDeath: number;
+      readonly announcedStreak: number;
+      readonly killLag: ScoreLag;
+      readonly deathLag: ScoreLag;
+      readonly noted: readonly string[];
+    };
 
 export type Step = {
   watch: Watch;
   remark: Remark | undefined;
 };
+
+export type PrimedWatch = Extract<Watch, { status: "primed" }>;
 
 type Candidate = {
   priority: number;
@@ -92,22 +100,18 @@ type Track = {
 };
 
 export function freshWatch(): Watch {
-  return {
-    primed: false,
-    inMatch: false,
-    lastEventId: -1,
-    lastGameTime: 0,
-    lastKills: 0,
-    lastDeaths: 0,
-    killsAtDeath: 0,
-    announcedStreak: 0,
-    pendingKill: false,
-    pendingDeath: false,
-    noted: [],
-  };
+  return { status: "unprimed" };
+}
+
+export function isInMatch(watch: Watch): boolean {
+  return watch.status === "primed" && watch.phase === "active";
 }
 
 export function markNoted(watch: Watch, key: string): Watch {
+  if (watch.status !== "primed") {
+    return watch;
+  }
+
   for (const note of watch.noted) {
     if (note === key) {
       return watch;
@@ -117,50 +121,56 @@ export function markNoted(watch: Watch, key: string): Watch {
   const noted = watch.noted.slice();
   noted.push(key);
 
-  return {
-    primed: watch.primed,
-    inMatch: watch.inMatch,
-    lastEventId: watch.lastEventId,
-    lastGameTime: watch.lastGameTime,
-    lastKills: watch.lastKills,
-    lastDeaths: watch.lastDeaths,
-    killsAtDeath: watch.killsAtDeath,
-    announcedStreak: watch.announcedStreak,
-    pendingKill: watch.pendingKill,
-    pendingDeath: watch.pendingDeath,
-    noted,
-  };
+  return { ...watch, noted };
 }
 
 export function stepWatch(input: Watch, match: LiveMatch): Step {
-  if (input.primed && match.gameTime + 15 < input.lastGameTime) {
+  if (input.status === "primed" && match.gameTime + 15 < input.lastGameTime) {
     return stepWatch(freshWatch(), match);
   }
 
-  let watch = input;
-
-  if (!watch.primed) {
-    const late = match.gameTime >= lateJoinSec;
-    const ending = newest(match)?.name === "GameEnd";
-    watch = {
-      primed: true,
-      inMatch: !late || !ending,
-      lastEventId: late ? maxId(match) : -1,
-      lastGameTime: match.gameTime,
-      lastKills: match.you?.kills ?? 0,
-      lastDeaths: match.you?.deaths ?? 0,
-      killsAtDeath: match.you?.kills ?? 0,
-      announcedStreak: 0,
-      pendingKill: false,
-      pendingDeath: false,
-      noted: late ? historyNotes(match) : [],
-    };
-
-    if (late) {
-      return { watch, remark: undefined };
-    }
+  if (input.status === "unprimed") {
+    return primeWatch(match);
   }
 
+  return advanceWatch(input, match);
+}
+
+function primeWatch(match: LiveMatch): Step {
+  const late = match.gameTime >= lateJoinSec;
+  const ending = newest(match)?.name === "GameEnd";
+  const watch = joinedWatch(match, late, ending);
+
+  if (late) {
+    return { watch, remark: undefined };
+  }
+
+  return advanceWatch(watch, match);
+}
+
+function joinedWatch(
+  match: LiveMatch,
+  late: boolean,
+  ending: boolean,
+): PrimedWatch {
+  const phase: MatchPhase = late && ending ? "ended" : "active";
+
+  return {
+    status: "primed",
+    phase,
+    lastEventId: late ? maxId(match) : -1,
+    lastGameTime: match.gameTime,
+    lastKills: match.you?.kills ?? 0,
+    lastDeaths: match.you?.deaths ?? 0,
+    killsAtDeath: match.you?.kills ?? 0,
+    announcedStreak: 0,
+    killLag: "none",
+    deathLag: "none",
+    noted: late ? historyNotes(match) : [],
+  };
+}
+
+function advanceWatch(watch: PrimedWatch, match: LiveMatch): Step {
   const track: Track = {
     killsAtDeath: watch.killsAtDeath,
     announced: watch.announcedStreak,
@@ -190,29 +200,7 @@ export function stepWatch(input: Watch, match: LiveMatch): Step {
   }
 
   const you = match.you;
-
-  let pendingKill = watch.pendingKill;
-  let pendingDeath = watch.pendingDeath;
-
-  if (you !== undefined) {
-    if (track.sawDeath) {
-      pendingDeath = false;
-    } else if (pendingDeath) {
-      candidates.push(unnamedDeath(match, track));
-      pendingDeath = false;
-    } else if (you.deaths > watch.lastDeaths) {
-      pendingDeath = true;
-    }
-
-    if (track.sawKill) {
-      pendingKill = false;
-    } else if (pendingKill) {
-      candidates.push(unnamedKill(track));
-      pendingKill = false;
-    } else if (you.kills > watch.lastKills) {
-      pendingKill = true;
-    }
-  }
+  const backup = scoreBackup(watch, match, track, candidates);
 
   paint(candidates, track);
 
@@ -220,7 +208,6 @@ export function stepWatch(input: Watch, match: LiveMatch): Step {
     notePlayers(match, watch.noted, candidates);
   }
 
-  const live = track.ended ? false : track.started ? true : watch.inMatch;
   const chosen = best(candidates);
 
   const spoken =
@@ -229,19 +216,66 @@ export function stepWatch(input: Watch, match: LiveMatch): Step {
   return {
     remark: spoken?.remark,
     watch: {
-      primed: true,
-      inMatch: live,
+      status: "primed",
+      phase: nextPhase(watch.phase, track),
       lastEventId,
       lastGameTime: match.gameTime,
       lastKills: you?.kills ?? watch.lastKills,
       lastDeaths: you?.deaths ?? watch.lastDeaths,
       killsAtDeath: track.killsAtDeath,
       announcedStreak: track.announced,
-      pendingKill,
-      pendingDeath,
+      killLag: backup.kill,
+      deathLag: backup.death,
       noted: watch.noted,
     },
   };
+}
+
+function nextPhase(phase: MatchPhase, track: Track): MatchPhase {
+  if (track.ended) {
+    return "ended";
+  }
+
+  if (track.started) {
+    return "active";
+  }
+
+  return phase;
+}
+
+function scoreBackup(
+  watch: PrimedWatch,
+  match: LiveMatch,
+  track: Track,
+  candidates: Candidate[],
+) {
+  let kill: ScoreLag = watch.killLag;
+  let death: ScoreLag = watch.deathLag;
+  const you = match.you;
+
+  if (you === undefined) {
+    return { kill, death };
+  }
+
+  if (track.sawDeath) {
+    death = "none";
+  } else if (death === "pending") {
+    candidates.push(unnamedDeath(match, track));
+    death = "none";
+  } else if (you.deaths > watch.lastDeaths) {
+    death = "pending";
+  }
+
+  if (track.sawKill) {
+    kill = "none";
+  } else if (kill === "pending") {
+    candidates.push(unnamedKill(track));
+    kill = "none";
+  } else if (you.kills > watch.lastKills) {
+    kill = "pending";
+  }
+
+  return { kill, death };
 }
 
 function newer(events: readonly LiveEvent[], lastId: number): LiveEvent[] {

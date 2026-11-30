@@ -19,22 +19,35 @@ export type MatchRemarks = {
   follow: (followers: readonly RemarkFollow[]) => void;
 };
 
+type RemarkState =
+  | { readonly status: "idle" }
+  | { readonly status: "speaking"; readonly controller: AbortController };
+
 export function openMatchRemarks(
   host: RemarkHost,
   signal: AbortSignal,
 ): MatchRemarks {
-  let line = new AbortController();
-  let busy = false;
+  let state: RemarkState = { status: "idle" };
 
   const speak: RemarkSpeak = async (cue, fallback) => {
-    const current = host.session();
-    const currentLine = line.signal;
+    switch (state.status) {
+      case "speaking":
+        return false;
+      case "idle":
+        break;
+      default:
+        return assertNever(state);
+    }
 
-    if (current === undefined || !host.idle() || busy || currentLine.aborted) {
+    const current = host.session();
+
+    if (current === undefined || !host.idle()) {
       return false;
     }
 
-    busy = true;
+    const controller = new AbortController();
+
+    state = { status: "speaking", controller };
 
     try {
       return await remarkAndSpeak(
@@ -42,17 +55,41 @@ export function openMatchRemarks(
         host.speaker,
         cue,
         fallback,
-        currentLine,
+        controller.signal,
       );
     } finally {
-      busy = false;
+      releaseLine(controller);
+    }
+  };
+
+  const releaseLine = (controller: AbortController) => {
+    switch (state.status) {
+      case "speaking":
+        if (state.controller === controller) {
+          state = { status: "idle" };
+        }
+
+        return;
+      case "idle":
+        return;
+      default:
+        assertNever(state);
     }
   };
 
   return {
     stop() {
-      line.abort();
-      line = new AbortController();
+      switch (state.status) {
+        case "idle":
+          return;
+        case "speaking":
+          state.controller.abort();
+          state = { status: "idle" };
+
+          return;
+        default:
+          assertNever(state);
+      }
     },
     follow(followers) {
       for (const follower of followers) {
@@ -60,4 +97,8 @@ export function openMatchRemarks(
       }
     },
   };
+}
+
+function assertNever(state: never): never {
+  throw new Error(`unexpected remark state ${String(state)}`);
 }

@@ -15,7 +15,11 @@ import {
   type TranscriptEvent,
 } from "@caprice/core";
 
-import { loadModelSource, readMcpServers } from "./endpoint.ts";
+import {
+  loadModelSource,
+  readMcpServers,
+  type ModelSource,
+} from "./endpoint.ts";
 import type { Integration } from "./integration.ts";
 
 export type CapriceDeps = {
@@ -38,10 +42,12 @@ export type CapriceDeps = {
 };
 
 export type CapriceStartup =
-  | { status: "ready"; session: Session }
+  | { status: "ready"; session: Session; close: () => Promise<void> }
   | { status: "misconfigured"; message: string };
 
 export async function openCaprice(deps: CapriceDeps): Promise<CapriceStartup> {
+  let close: (() => Promise<void>) | undefined;
+
   try {
     const source = await loadModelSource(deps.env, {
       inShell: deps.inShell,
@@ -61,48 +67,23 @@ export async function openCaprice(deps: CapriceDeps): Promise<CapriceStartup> {
       return { status: "misconfigured", message: connected.error.message };
     }
 
+    close = connected.value.close;
+
     const tools = toolsFrom(deps.integrations, connected.value.tools);
+    const session = sessionFrom(deps, source, persona, tools);
+    const release = close;
 
-    if (source.where === "shell") {
-      const deadlineMs = source.config.timeoutMs ?? modelDeadlineMs;
+    close = undefined;
 
-      return ready(
-        openSession(
-          persona,
-          chatModel(
-            source.config.model,
-            source.config.protocol,
-            deps.postShell,
-            deadlineMs,
-          ),
-          tools,
-          deps.remembered,
-        ),
+    return { status: "ready", session, close: release };
+  } catch (caught) {
+    if (close !== undefined) {
+      await close().then(
+        () => undefined,
+        () => undefined,
       );
     }
 
-    const endpoint = source.endpoint;
-
-    return ready(
-      openSession(
-        persona,
-        chatModel(
-          endpoint.model,
-          endpoint.protocol,
-          (body, signal, deadlineMs) =>
-            deps.postBrowser(
-              endpoint.url,
-              body,
-              endpoint.apiKey,
-              signal,
-              deadlineMs,
-            ),
-        ),
-        tools,
-        deps.remembered,
-      ),
-    );
-  } catch (caught) {
     if (caught instanceof Error && caught.message.length > 0) {
       return { status: "misconfigured", message: caught.message };
     }
@@ -111,8 +92,38 @@ export async function openCaprice(deps: CapriceDeps): Promise<CapriceStartup> {
   }
 }
 
-function ready(session: Session): CapriceStartup {
-  return { status: "ready", session };
+function sessionFrom(
+  deps: CapriceDeps,
+  source: ModelSource,
+  persona: string,
+  tools: Tool[],
+): Session {
+  if (source.where === "shell") {
+    const deadlineMs = source.config.timeoutMs ?? modelDeadlineMs;
+
+    return openSession(
+      persona,
+      chatModel(
+        source.config.model,
+        source.config.protocol,
+        deps.postShell,
+        deadlineMs,
+      ),
+      tools,
+      deps.remembered,
+    );
+  }
+
+  const endpoint = source.endpoint;
+
+  return openSession(
+    persona,
+    chatModel(endpoint.model, endpoint.protocol, (body, signal, deadlineMs) =>
+      deps.postBrowser(endpoint.url, body, endpoint.apiKey, signal, deadlineMs),
+    ),
+    tools,
+    deps.remembered,
+  );
 }
 
 function personaFrom(

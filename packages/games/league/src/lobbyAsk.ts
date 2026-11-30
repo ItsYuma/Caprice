@@ -1,3 +1,5 @@
+import { compactName } from "./json.ts";
+
 export type LobbyAsk = {
   queue: boolean;
   cancel: boolean;
@@ -123,40 +125,59 @@ function scan(text: string): LobbyAsk | undefined {
       return undefined;
     }
 
-    if (command.kind === "queue") {
-      if (queue) {
-        return undefined;
-      }
+    switch (command.kind) {
+      case "queue":
+        if (queue) {
+          return undefined;
+        }
 
-      queue = true;
-    } else if (command.kind === "cancel") {
-      if (cancel) {
-        return undefined;
-      }
+        queue = true;
+        break;
 
-      cancel = true;
-    } else if (command.kind === "accept") {
-      if (accept) {
-        return undefined;
-      }
+      case "cancel":
+        if (cancel) {
+          return undefined;
+        }
 
-      accept = true;
-    } else if (command.kind === "ban") {
-      if (ban.length > 0) {
-        return undefined;
-      }
+        cancel = true;
+        break;
 
-      ban = command.name;
-    } else if (pick.length > 0) {
-      return undefined;
-    } else {
-      pick = command.name;
+      case "accept":
+        if (accept) {
+          return undefined;
+        }
+
+        accept = true;
+        break;
+
+      case "ban":
+        if (ban.length > 0) {
+          return undefined;
+        }
+
+        ban = command.name;
+        break;
+
+      case "pick":
+        if (pick.length > 0) {
+          return undefined;
+        }
+
+        pick = command.name;
+        break;
+
+      default:
+        return assertNever(command.kind);
     }
 
     index = command.next;
   }
 
   return { queue, cancel, accept, ban, pick };
+}
+
+function assertNever(value: never): never {
+  throw new Error(`unexpected ${String(value)}`);
 }
 
 function readCommand(text: string, index: number): Command | undefined {
@@ -278,27 +299,13 @@ function isChampionQuery(name: string): boolean {
     return false;
   }
 
-  const wanted = compact(name);
+  const wanted = compactName(name);
 
   if (wanted.length < 2 || stops.has(wanted)) {
     return false;
   }
 
   return true;
-}
-
-function compact(text: string): string {
-  let word = "";
-
-  for (const part of text.toLowerCase().split(/[^a-z0-9]+/)) {
-    if (part.length === 0 || part === "and") {
-      continue;
-    }
-
-    word += part;
-  }
-
-  return word;
 }
 
 function normalize(text: string): string {

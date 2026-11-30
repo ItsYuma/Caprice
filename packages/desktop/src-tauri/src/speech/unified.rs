@@ -26,42 +26,58 @@ enum Ask {
     Stop,
 }
 
+enum NativeState {
+    Streaming { fed: usize, committed: String },
+    Finalized { committed: String, full: String },
+}
+
 struct Native<'stream, 'session> {
     stream: &'stream mut Stream<'session>,
-    fed: usize,
-    shown: String,
-    finalized: bool,
-    full: Option<String>,
+    state: NativeState,
 }
 
 impl<'stream, 'session> Native<'stream, 'session> {
     fn new(stream: &'stream mut Stream<'session>) -> Self {
         Self {
             stream,
-            fed: 0,
-            shown: String::new(),
-            finalized: false,
-            full: None,
+            state: NativeState::Streaming {
+                fed: 0,
+                committed: String::new(),
+            },
         }
     }
 
     fn pull(&mut self) {
         let text = self.stream.text();
-        self.shown = text.committed;
-        if self.finalized {
-            self.full = Some(text.full.trim().to_string());
+        match &mut self.state {
+            NativeState::Streaming { committed, .. } => {
+                *committed = text.committed;
+            }
+            NativeState::Finalized { committed, full } => {
+                *committed = text.committed;
+                *full = text.full.trim().to_string();
+            }
         }
     }
 }
 
 impl RangeDecoder for Native<'_, '_> {
     fn observe(&mut self, audio: &[f32]) -> Result<(), String> {
-        if audio.len() < self.fed {
-            return Err("parakeet audio went backwards".to_string());
-        }
-        if audio.len() > self.fed {
-            self.stream.feed(&audio[self.fed..]).map_err(show_run)?;
-            self.fed = audio.len();
+        let fed = match &self.state {
+            NativeState::Streaming { fed, .. } => Some(*fed),
+            NativeState::Finalized { .. } => None,
+        };
+        if let Some(fed) = fed {
+            if audio.len() < fed {
+                return Err("parakeet audio went backwards".to_string());
+            }
+            if audio.len() > fed {
+                self.stream.feed(&audio[fed..]).map_err(show_run)?;
+                match &mut self.state {
+                    NativeState::Streaming { fed, .. } => *fed = audio.len(),
+                    NativeState::Finalized { .. } => {}
+                }
+            }
         }
         self.pull();
         Ok(())
@@ -75,24 +91,44 @@ impl RangeDecoder for Native<'_, '_> {
         _commit_start: usize,
         commit_end: usize,
     ) -> Result<String, String> {
-        if !self.finalized && commit_end == audio.len() && window_end == audio.len() {
+        let should_finalize = match &self.state {
+            NativeState::Streaming { .. } => commit_end == audio.len() && window_end == audio.len(),
+            NativeState::Finalized { .. } => false,
+        };
+        if should_finalize {
             self.stream.finalize().map_err(show_run)?;
-            self.finalized = true;
+            let committed = match &self.state {
+                NativeState::Streaming { committed, .. }
+                | NativeState::Finalized { committed, .. } => committed.clone(),
+            };
+            self.state = NativeState::Finalized {
+                committed,
+                full: String::new(),
+            };
             self.pull();
         }
         Ok(String::new())
     }
 
     fn partial_text(&self) -> Option<String> {
-        Some(self.shown.clone())
+        match &self.state {
+            NativeState::Streaming { committed, .. } | NativeState::Finalized { committed, .. } => {
+                Some(committed.clone())
+            }
+        }
     }
 
     fn final_transcript(&self) -> Option<String> {
-        let full = self.full.clone()?;
-        if full.is_empty() && !self.shown.is_empty() {
-            return Some(self.shown.trim().to_string());
+        match &self.state {
+            NativeState::Streaming { .. } => None,
+            NativeState::Finalized { committed, full } => {
+                if full.is_empty() && !committed.is_empty() {
+                    Some(committed.trim().to_string())
+                } else {
+                    Some(full.clone())
+                }
+            }
         }
-        Some(full)
     }
 }
 

@@ -137,77 +137,112 @@ export function holdToTalk(
   };
 
   const finishTurn = () => {
-    if (state.status === "listening" || state.status === "busy") {
-      enter({ status: "idle" });
+    switch (state.status) {
+      case "listening":
+      case "busy":
+        enter({ status: "idle" });
+
+        return;
+      case "idle":
+      case "armed":
+        return;
+      default:
+        return assertNever(state);
     }
   };
 
   const begin = () => {
-    if (state.status !== "armed") {
-      return;
+    switch (state.status) {
+      case "idle":
+      case "listening":
+      case "busy":
+        return;
+      case "armed": {
+        enter({ status: "listening" });
+
+        let pending: Promise<void>;
+
+        try {
+          pending = turn();
+        } catch {
+          enter({ status: "idle" });
+
+          return;
+        }
+
+        void pending.then(finishTurn, finishTurn);
+
+        return;
+      }
+
+      default:
+        return assertNever(state);
     }
-
-    enter({ status: "listening" });
-
-    let pending: Promise<void>;
-
-    try {
-      pending = turn();
-    } catch {
-      enter({ status: "idle" });
-
-      return;
-    }
-
-    void pending.then(finishTurn, finishTurn);
   };
 
   return {
     phase: () => state.status,
     press() {
-      if (state.status !== "idle") {
-        return;
-      }
+      switch (state.status) {
+        case "armed":
+        case "listening":
+        case "busy":
+          return;
+        case "idle": {
+          state = { status: "armed", cancel: () => {} };
+          onPhase("armed");
 
-      state = { status: "armed", cancel: () => {} };
-      onPhase("armed");
+          const cancel = later(begin);
 
-      const cancel = later(begin);
+          if (state.status === "armed") {
+            state = { status: "armed", cancel };
+          }
 
-      if (state.status === "armed") {
-        state = { status: "armed", cancel };
+          return;
+        }
+
+        default:
+          return assertNever(state);
       }
     },
     pressNow() {
-      if (state.status === "listening" || state.status === "busy") {
-        return;
+      switch (state.status) {
+        case "listening":
+        case "busy":
+          return;
+        case "armed":
+          state.cancel();
+          begin();
+
+          return;
+        case "idle":
+          state = { status: "armed", cancel: () => {} };
+          onPhase("armed");
+          begin();
+
+          return;
+        default:
+          return assertNever(state);
       }
-
-      if (state.status === "armed") {
-        state.cancel();
-        begin();
-
-        return;
-      }
-
-      state = { status: "armed", cancel: () => {} };
-      onPhase("armed");
-      begin();
     },
     release() {
-      if (state.status === "armed") {
-        state.cancel();
-        enter({ status: "idle" });
+      switch (state.status) {
+        case "armed":
+          state.cancel();
+          enter({ status: "idle" });
 
-        return;
+          return;
+        case "listening":
+          enter({ status: "busy" });
+          listener.release();
+
+          return;
+        case "idle":
+        case "busy":
+          return;
+        default:
+          return assertNever(state);
       }
-
-      if (state.status !== "listening") {
-        return;
-      }
-
-      enter({ status: "busy" });
-      listener.release();
     },
   };
 }
@@ -220,8 +255,12 @@ function afterTalkHold(run: () => void): () => void {
   };
 }
 
+type KeyChordState =
+  | { readonly status: "idle" }
+  | { readonly status: "held"; readonly chord: TalkChord };
+
 export function bindTalk(hold: TalkHold, target: EventTarget): () => void {
-  let chord: TalkChord | undefined;
+  let keys: KeyChordState = { status: "idle" };
 
   const down = (event: Event) => {
     if (!isKeyEvent(event)) {
@@ -230,30 +269,48 @@ export function bindTalk(hold: TalkHold, target: EventTarget): () => void {
 
     const next = talkChord(event);
 
-    if (next === undefined || chord !== undefined) {
+    switch (keys.status) {
+      case "held":
+        return;
+      case "idle":
+        break;
+      default:
+        assertNever(keys);
+    }
+
+    if (next === undefined) {
       return;
     }
 
     event.preventDefault();
-    chord = next;
+    keys = { status: "held", chord: next };
     hold.press();
   };
 
   const up = (event: Event) => {
-    if (!isKeyEvent(event) || chord === undefined) {
+    if (!isKeyEvent(event)) {
       return;
     }
 
-    if (!releasesChord(chord, event)) {
-      return;
-    }
+    switch (keys.status) {
+      case "idle":
+        return;
+      case "held":
+        if (!releasesChord(keys.chord, event)) {
+          return;
+        }
 
-    chord = undefined;
-    hold.release();
+        keys = { status: "idle" };
+        hold.release();
+
+        return;
+      default:
+        assertNever(keys);
+    }
   };
 
   const blur = () => {
-    chord = undefined;
+    keys = { status: "idle" };
     hold.release();
   };
 
@@ -336,15 +393,21 @@ function primaryDrag(event: Event): event is PointerPress {
   return pointerPress(event) && (event.buttons & 1) === 1;
 }
 
+type PointerState =
+  | { readonly status: "idle" }
+  | {
+      readonly status: "tracking";
+      readonly startX: number;
+      readonly startY: number;
+    }
+  | { readonly status: "dragged" };
+
 export function bindTalkButton(
   button: TalkTarget,
   hold: TalkHold,
   drag: () => void,
 ): () => void {
-  let startX = 0;
-  let startY = 0;
-  let tracking = false;
-  let dragged = false;
+  let pointer: PointerState = { status: "idle" };
 
   const down = (event: Event) => {
     if (!primaryDown(event)) {
@@ -353,25 +416,41 @@ export function bindTalkButton(
 
     event.preventDefault();
     button.setPointerCapture(event.pointerId);
-    startX = event.clientX;
-    startY = event.clientY;
-    tracking = true;
-    dragged = false;
+    pointer = {
+      status: "tracking",
+      startX: event.clientX,
+      startY: event.clientY,
+    };
     hold.press();
   };
 
   const move = (event: Event) => {
-    if (!primaryDrag(event) || !tracking || dragged) {
+    if (!primaryDrag(event)) {
       return;
     }
 
-    const moved = pointerMoved(startX, startY, event.clientX, event.clientY);
+    switch (pointer.status) {
+      case "idle":
+      case "dragged":
+        return;
+      case "tracking":
+        break;
+      default:
+        assertNever(pointer);
+    }
+
+    const moved = pointerMoved(
+      pointer.startX,
+      pointer.startY,
+      event.clientX,
+      event.clientY,
+    );
 
     if (!dragInsteadOfTalk(hold.phase(), moved)) {
       return;
     }
 
-    dragged = true;
+    pointer = { status: "dragged" };
 
     if (button.hasPointerCapture(event.pointerId)) {
       button.releasePointerCapture(event.pointerId);
@@ -382,7 +461,7 @@ export function bindTalkButton(
   };
 
   const release = () => {
-    tracking = false;
+    pointer = { status: "idle" };
     hold.release();
   };
 
@@ -397,4 +476,8 @@ export function bindTalkButton(
     button.removeEventListener("pointerup", release);
     button.removeEventListener("pointercancel", release);
   };
+}
+
+function assertNever(status: never): never {
+  throw new Error(`unexpected talk state ${String(status)}`);
 }

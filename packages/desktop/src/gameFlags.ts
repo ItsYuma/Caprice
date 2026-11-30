@@ -1,6 +1,12 @@
+import { isPlainObject, isString, readStringList } from "./json.ts";
+
+export type EnabledGames = {
+  readonly enabledGames: readonly string[];
+};
+
 export function readDetectedIds(raw: string): readonly string[] {
   try {
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw);
 
     if (!isStringList(parsed)) {
       return [];
@@ -12,35 +18,36 @@ export function readDetectedIds(raw: string): readonly string[] {
   }
 }
 
+export function hasEnabledGames(value: unknown): value is EnabledGames {
+  if (!isPlainObject(value)) {
+    return false;
+  }
+
+  return readStringList(value, "enabledGames") !== undefined;
+}
+
 export function readEnabledGames(raw: string): readonly string[] {
   try {
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw);
 
-    if (!isRecord(parsed)) {
+    if (!hasEnabledGames(parsed)) {
       return [];
     }
 
-    const enabled = parsed.enabledGames;
-
-    if (!isStringList(enabled)) {
-      return [];
-    }
-
-    return enabled;
+    return parsed.enabledGames;
   } catch {
     return [];
   }
 }
 
-type JsonRecord = {
-  readonly [key: string]: JsonValue;
-};
+export function readEnabledGamesFromValue(
+  value: EnabledGames | string,
+): readonly string[] {
+  if (isString(value)) {
+    return readEnabledGames(value);
+  }
 
-type JsonValue =
-  string | number | boolean | null | JsonRecord | readonly JsonValue[];
-
-function isRecord(value: unknown): value is JsonRecord {
-  return Object.prototype.toString.call(value) === "[object Object]";
+  return value.enabledGames;
 }
 
 function isStringList(value: unknown): value is readonly string[] {
@@ -55,8 +62,4 @@ function isStringList(value: unknown): value is readonly string[] {
   }
 
   return true;
-}
-
-function isString(value: unknown): value is string {
-  return Object.prototype.toString.call(value) === "[object String]";
 }

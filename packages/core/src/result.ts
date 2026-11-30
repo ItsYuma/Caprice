@@ -2,6 +2,8 @@ export type Result<T> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly error: Error };
 
+type CauseBlank = "keep" | "drop";
+
 export function ok<T>(value: T): Result<T> {
   return { ok: true, value };
 }
@@ -11,15 +13,7 @@ export function fail<T>(message: string): Result<T> {
 }
 
 export function fromCause<T>(cause: unknown, fallback: string): Result<T> {
-  if (cause instanceof Error && cause.message.length > 0) {
-    return { ok: false, error: cause };
-  }
-
-  if (isString(cause) && cause.length > 0) {
-    return fail(cause);
-  }
-
-  return fail(fallback);
+  return { ok: false, error: errorFrom(cause, fallback, "drop") };
 }
 
 export async function tryCatch<T>(
@@ -31,16 +25,22 @@ export async function tryCatch<T>(
 
     return ok(value);
   } catch (caught) {
-    if (isError(caught)) {
-      return { ok: false, error: caught };
-    }
-
-    if (isString(caught)) {
-      return fail(caught);
-    }
-
-    return fail(fallback);
+    return { ok: false, error: errorFrom(caught, fallback, "keep") };
   }
+}
+
+function errorFrom(cause: unknown, fallback: string, blank: CauseBlank): Error {
+  const keepBlank = blank === "keep";
+
+  if (isError(cause) && (keepBlank || cause.message.length > 0)) {
+    return cause;
+  }
+
+  if (isString(cause) && (keepBlank || cause.length > 0)) {
+    return new Error(cause);
+  }
+
+  return new Error(fallback);
 }
 
 function isError(value: unknown): value is Error {

@@ -18,6 +18,8 @@ type Gate = {
   settled: () => boolean;
 };
 
+type GateState = "pending" | "settled";
+
 type ListenState =
   | { status: "idle" }
   | { status: "released" }
@@ -28,18 +30,14 @@ type ListenState =
   | { status: "finishing"; generation: number; gate: Gate }
   | { status: "abandoning"; generation: number; gate: Gate };
 
+type CancelQueueState =
+  | { readonly status: "clear" }
+  | { readonly status: "draining"; readonly pending: Promise<void> };
+
 export function captureListener(capture: Capture): PushListener {
   let generation = 0;
   let state: ListenState = { status: "idle" };
-  let cancelTail: Promise<void> | undefined;
-
-  function active(current: number): boolean {
-    return (
-      state.status !== "idle" &&
-      state.status !== "released" &&
-      state.generation === current
-    );
-  }
+  let cancelQueue: CancelQueueState = { status: "clear" };
 
   function settleIdle(): void {
     state = { status: "idle" };
@@ -61,10 +59,13 @@ export function captureListener(capture: Capture): PushListener {
       return;
     }
 
-    cancelTail = pending;
+    cancelQueue = { status: "draining", pending };
     void pending.then(() => {
-      if (cancelTail === pending) {
-        cancelTail = undefined;
+      if (
+        cancelQueue.status === "draining" &&
+        cancelQueue.pending === pending
+      ) {
+        cancelQueue = { status: "clear" };
       }
     });
   }
@@ -73,50 +74,76 @@ export function captureListener(capture: Capture): PushListener {
     try {
       await capture.begin();
     } catch (cause) {
-      if (!active(current)) {
-        return;
+      switch (state.status) {
+        case "idle":
+        case "released":
+          return;
+        case "starting-cancel":
+          if (state.generation !== current) {
+            return;
+          }
+
+          settleIdle();
+          invokeCancel(current);
+
+          return;
+        case "starting":
+        case "starting-release":
+        case "recording":
+        case "finishing":
+        case "abandoning":
+          if (state.generation !== current) {
+            return;
+          }
+
+          settleIdle();
+
+          if (!gate.settled()) {
+            gate.reject(listenError(cause));
+          }
+
+          return;
+        default:
+          return assertNever(state);
       }
+    }
 
-      const cancel = state.status === "starting-cancel";
+    switch (state.status) {
+      case "idle":
+      case "released":
+      case "recording":
+      case "finishing":
+      case "abandoning":
+        return;
+      case "starting-cancel":
+        if (state.generation !== current) {
+          return;
+        }
 
-      settleIdle();
-
-      if (cancel) {
+        settleIdle();
         invokeCancel(current);
 
         return;
-      }
+      case "starting-release":
+        if (state.generation !== current) {
+          return;
+        }
 
-      if (!gate.settled()) {
-        gate.reject(listenError(cause));
-      }
+        state = { status: "finishing", generation: current, gate };
+        void finish(current, gate);
 
-      return;
+        return;
+      case "starting":
+        if (state.generation !== current) {
+          return;
+        }
+
+        state = { status: "recording", generation: current, gate };
+
+        return;
+      default:
+        return assertNever(state);
     }
-
-    if (!active(current)) {
-      return;
-    }
-
-    if (state.status === "starting-cancel") {
-      settleIdle();
-      invokeCancel(current);
-
-      return;
-    }
-
-    if (state.status === "starting-release") {
-      state = { status: "finishing", generation: current, gate };
-      void finish(current, gate);
-
-      return;
-    }
-
-    if (state.status !== "starting") {
-      return;
-    }
-
-    state = { status: "recording", generation: current, gate };
   }
 
   async function finish(current: number, gate: Gate): Promise<void> {
@@ -129,143 +156,196 @@ export function captureListener(capture: Capture): PushListener {
       failure = listenError(cause);
     }
 
-    if (
-      !active(current) ||
-      (state.status !== "finishing" && state.status !== "abandoning")
-    ) {
-      return;
+    switch (state.status) {
+      case "idle":
+      case "released":
+      case "starting":
+      case "starting-release":
+      case "starting-cancel":
+      case "recording":
+        return;
+      case "abandoning":
+        if (state.generation !== current) {
+          return;
+        }
+
+        settleIdle();
+
+        return;
+      case "finishing":
+        if (state.generation !== current) {
+          return;
+        }
+
+        settleIdle();
+
+        if (gate.settled()) {
+          return;
+        }
+
+        if (failure !== undefined) {
+          gate.reject(failure);
+
+          return;
+        }
+
+        gate.resolve({ text: text.trim() });
+
+        return;
+      default:
+        return assertNever(state);
+    }
+  }
+
+  function start(releaseRequested: boolean): Promise<Heard> {
+    const tail =
+      cancelQueue.status === "draining" ? cancelQueue.pending : undefined;
+
+    generation += 1;
+    const current = generation;
+    const gate = openGate();
+
+    state = releaseRequested
+      ? { status: "starting-release", generation: current, gate }
+      : { status: "starting", generation: current, gate };
+
+    if (tail === undefined) {
+      void begin(current, gate);
+    } else {
+      void tail.then(() => {
+        if (generation !== current) {
+          return;
+        }
+
+        switch (state.status) {
+          case "idle":
+            return;
+          case "released":
+          case "starting":
+          case "starting-release":
+          case "starting-cancel":
+          case "recording":
+          case "finishing":
+          case "abandoning":
+            void begin(current, gate);
+
+            return;
+          default:
+            return assertNever(state);
+        }
+      });
     }
 
-    const abandoned = state.status === "abandoning";
-
-    settleIdle();
-
-    if (abandoned || gate.settled() || failure !== undefined) {
-      if (!abandoned && failure !== undefined && !gate.settled()) {
-        gate.reject(failure);
-      }
-
-      return;
-    }
-
-    gate.resolve({ text: text.trim() });
+    return gate.promise;
   }
 
   return {
     release() {
-      if (state.status === "idle") {
-        state = { status: "released" };
+      switch (state.status) {
+        case "idle":
+          state = { status: "released" };
 
-        return;
-      }
+          return;
+        case "released":
+        case "starting-release":
+        case "starting-cancel":
+        case "finishing":
+        case "abandoning":
+          return;
+        case "starting":
+          state = {
+            status: "starting-release",
+            generation: state.generation,
+            gate: state.gate,
+          };
 
-      if (
-        state.status === "released" ||
-        state.status === "starting-release" ||
-        state.status === "starting-cancel" ||
-        state.status === "finishing" ||
-        state.status === "abandoning"
-      ) {
-        return;
-      }
+          return;
+        case "recording": {
+          const current = state.generation;
+          const gate = state.gate;
 
-      if (state.status === "starting") {
-        state = {
-          status: "starting-release",
-          generation: state.generation,
-          gate: state.gate,
-        };
+          state = { status: "finishing", generation: current, gate };
+          void finish(current, gate);
 
-        return;
-      }
+          return;
+        }
 
-      if (state.status === "recording") {
-        const current = state.generation;
-        const gate = state.gate;
-
-        state = { status: "finishing", generation: current, gate };
-        void finish(current, gate);
+        default:
+          return assertNever(state);
       }
     },
     cancel() {
-      if (state.status === "idle" || state.status === "released") {
-        state = { status: "idle" };
+      switch (state.status) {
+        case "idle":
+        case "released":
+          state = { status: "idle" };
 
-        return;
+          return;
+        case "starting":
+        case "starting-release": {
+          const gate = state.gate;
+
+          state = {
+            status: "starting-cancel",
+            generation: state.generation,
+            gate,
+          };
+          gate.reject(new Error("cancelled"));
+
+          return;
+        }
+
+        case "starting-cancel":
+          state.gate.reject(new Error("cancelled"));
+
+          return;
+        case "recording": {
+          const current = state.generation;
+          const gate = state.gate;
+
+          gate.reject(new Error("cancelled"));
+          settleIdle();
+          invokeCancel(current);
+
+          return;
+        }
+
+        case "finishing": {
+          const current = state.generation;
+          const gate = state.gate;
+
+          gate.reject(new Error("cancelled"));
+          state = { status: "abandoning", generation: current, gate };
+          invokeCancel(current);
+
+          return;
+        }
+
+        case "abandoning":
+          state.gate.reject(new Error("cancelled"));
+
+          return;
+
+        default:
+          return assertNever(state);
       }
-
-      if (state.status === "starting" || state.status === "starting-release") {
-        const gate = state.gate;
-
-        state = {
-          status: "starting-cancel",
-          generation: state.generation,
-          gate,
-        };
-        gate.reject(new Error("cancelled"));
-
-        return;
-      }
-
-      if (state.status === "starting-cancel") {
-        state.gate.reject(new Error("cancelled"));
-
-        return;
-      }
-
-      if (state.status === "recording") {
-        const current = state.generation;
-        const gate = state.gate;
-
-        gate.reject(new Error("cancelled"));
-        settleIdle();
-        invokeCancel(current);
-
-        return;
-      }
-
-      if (state.status === "finishing") {
-        const current = state.generation;
-        const gate = state.gate;
-
-        gate.reject(new Error("cancelled"));
-        state = { status: "abandoning", generation: current, gate };
-        invokeCancel(current);
-
-        return;
-      }
-
-      state.gate.reject(new Error("cancelled"));
     },
     listen() {
-      if (state.status !== "idle" && state.status !== "released") {
-        return Promise.reject(new Error("already listening"));
+      switch (state.status) {
+        case "idle":
+          return start(false);
+        case "released":
+          return start(true);
+        case "starting":
+        case "starting-release":
+        case "starting-cancel":
+        case "recording":
+        case "finishing":
+        case "abandoning":
+          return Promise.reject(new Error("already listening"));
+        default:
+          return assertNever(state);
       }
-
-      const releaseRequested = state.status === "released";
-      const tail = cancelTail;
-
-      generation += 1;
-      const current = generation;
-      const gate = openGate();
-
-      state = releaseRequested
-        ? { status: "starting-release", generation: current, gate }
-        : { status: "starting", generation: current, gate };
-
-      if (tail === undefined) {
-        void begin(current, gate);
-      } else {
-        void tail.then(() => {
-          if (generation !== current || state.status === "idle") {
-            return;
-          }
-
-          void begin(current, gate);
-        });
-      }
-
-      return gate.promise;
     },
   };
 }
@@ -273,25 +353,33 @@ export function captureListener(capture: Capture): PushListener {
 function openGate(): Gate {
   let resolve: (heard: Heard) => void = () => {};
   let reject: (error: Error) => void = () => {};
-  let settled = false;
+  let gateState: GateState = "pending";
+
+  const settle = (apply: () => void) => {
+    switch (gateState) {
+      case "settled":
+        return;
+      case "pending":
+        gateState = "settled";
+        apply();
+
+        return;
+      default:
+        return assertNever(gateState);
+    }
+  };
 
   const promise = new Promise<Heard>((succeed, fail) => {
     resolve = (heard) => {
-      if (settled) {
-        return;
-      }
-
-      settled = true;
-      succeed(heard);
+      settle(() => {
+        succeed(heard);
+      });
     };
 
     reject = (error) => {
-      if (settled) {
-        return;
-      }
-
-      settled = true;
-      fail(error);
+      settle(() => {
+        fail(error);
+      });
     };
   });
 
@@ -299,7 +387,7 @@ function openGate(): Gate {
     promise,
     resolve,
     reject,
-    settled: () => settled,
+    settled: () => gateState === "settled",
   };
 }
 
@@ -317,4 +405,8 @@ function listenError(cause: unknown): Error {
 
 function isMessage(cause: unknown): cause is string {
   return Object.prototype.toString.call(cause) === "[object String]";
+}
+
+function assertNever(value: never): never {
+  throw new Error("unexpected state", { cause: value });
 }

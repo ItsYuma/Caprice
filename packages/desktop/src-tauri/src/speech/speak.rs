@@ -1,7 +1,7 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 
-use super::limit::{tts_deadline, REPLY_BYTES};
+use super::limit::{http_client, read_body, tts_deadline, REPLY_BYTES};
 use super::reply;
 
 fn encode_audio(bytes: &[u8]) -> String {
@@ -46,12 +46,11 @@ pub(super) async fn post(text: String) -> Result<Vec<u8>, String> {
         payload["voice"] = serde_json::Value::String(voice);
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(tts_deadline()?)
-        .build()
-        .map_err(|err| err.to_string())?;
+    let deadline = tts_deadline()?;
+    let client = http_client()?;
     let mut request = client
         .post(url)
+        .timeout(deadline)
         .header("content-type", "application/json")
         .body(payload.to_string());
     if !api_key.is_empty() {
@@ -60,28 +59,11 @@ pub(super) async fn post(text: String) -> Result<Vec<u8>, String> {
 
     let response = request.send().await.map_err(show_http)?;
     let status = response.status();
-    let bytes = read_body(response).await?;
+    let bytes = read_body(response, REPLY_BYTES, show_http).await?;
     if !status.is_success() {
         return Err(format!("speech request failed: {}", status.as_u16()));
     }
     Ok(bytes)
-}
-
-async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
-    if response
-        .content_length()
-        .is_some_and(|len| len > REPLY_BYTES as u64)
-    {
-        return Err("speech reply is too large".to_string());
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(show_http)? {
-        if body.len().saturating_add(chunk.len()) > REPLY_BYTES {
-            return Err("speech reply is too large".to_string());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
 }
 
 fn show_http(err: reqwest::Error) -> String {

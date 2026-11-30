@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test";
 
-import { readDetectedIds, readEnabledGames } from "./gameFlags.ts";
+import {
+  hasEnabledGames,
+  readDetectedIds,
+  readEnabledGames,
+  readEnabledGamesFromValue,
+} from "./gameFlags.ts";
 import { playing } from "./playing.ts";
 
 const context = {
@@ -93,4 +98,24 @@ test("a bad game list enables and detects nothing", () => {
   expect(readEnabledGames('{"other":[]}')).toEqual([]);
   expect(readEnabledGames('{"enabledGames":"league"}')).toEqual([]);
   expect(readEnabledGames('{"enabledGames":["league"]}')).toEqual(["league"]);
+});
+
+test("enabled games are read from a settings object", () => {
+  const settings = { enabledGames: ["league"] };
+
+  expect(hasEnabledGames(settings)).toBe(true);
+
+  if (!hasEnabledGames(settings)) {
+    return;
+  }
+
+  expect(readEnabledGamesFromValue(settings)).toEqual(["league"]);
+  expect(readEnabledGamesFromValue('{"enabledGames":["league"]}')).toEqual([
+    "league",
+  ]);
+  expect(readEnabledGamesFromValue("nope")).toEqual([]);
+  expect(hasEnabledGames({ enabledGames: [] })).toBe(true);
+  expect(hasEnabledGames({ enabledGames: "league" })).toBe(false);
+  expect(hasEnabledGames({ enabledGames: ["league", 1] })).toBe(false);
+  expect(hasEnabledGames(null)).toBe(false);
 });

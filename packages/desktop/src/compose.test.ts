@@ -77,6 +77,8 @@ test("the shell posts the body and does not receive a key", async () => {
   expect(body.messages[0].content).toContain("/liveclientdata/allgamedata");
   expect(body.messages[0].content).toContain("league_lcu (action)");
   expect(body.messages[0].content).toContain("map_look (read)");
+  expect(opened.close).toBeInstanceOf(Function);
+  await opened.close();
 });
 
 test("a shell timeout replaces the browser default", async () => {
@@ -110,6 +112,7 @@ test("a shell timeout replaces the browser default", async () => {
 
   await opened.session.say("hi");
   expect(deadline).toBe(1_500);
+  await opened.close();
 });
 
 function deps(patch: Partial<CapriceDeps> = {}): CapriceDeps {

@@ -27,14 +27,21 @@ export type LobbyDesk = {
   follow: GameFollow;
 };
 
+type DeskState =
+  | { readonly status: "idle"; readonly memory: LobbyMemory }
+  | {
+      readonly status: "unsaid";
+      readonly memory: LobbyMemory;
+      readonly fact: LobbyFact;
+    };
+
 const cancelPath = "DELETE /lol-lobby/v2/lobby/matchmaking/search";
 
 export function openLobby(
   lcu: LobbyCall,
   sleep: (ms: number, signal: AbortSignal) => Promise<void> = abortableSleep,
 ): LobbyDesk {
-  let memory = emptyMemory();
-  let unsaid: LobbyFact | undefined;
+  let desk: DeskState = { status: "idle", memory: emptyMemory() };
   let tail: Promise<void> = Promise.resolve();
   let wake = new AbortController();
 
@@ -64,14 +71,8 @@ export function openLobby(
     const route = await exclusive(async () => {
       if (ask.cancel) {
         await tryCatch(lcu(cancelPath), "league client failed");
+        desk = hearCancel(desk);
         const facts: LobbyFact[] = [{ kind: "cancelled" }];
-        memory = {
-          plan: undefined,
-          champions: memory.champions,
-          misses: 0,
-          downTold: false,
-        };
-        unsaid = undefined;
 
         return {
           cue: lobbyCue(text, undefined, facts),
@@ -79,20 +80,11 @@ export function openLobby(
         };
       }
 
-      const earlier = unsaid;
-      unsaid = undefined;
-      memory = applyAsk(memory, ask);
-      const stepped = await runLobby(memory, lcu);
-      memory = stepped.memory;
-      const facts: LobbyFact[] = [];
-
-      if (earlier !== undefined) {
-        facts.push(earlier);
-      }
-
-      if (stepped.fact !== undefined) {
-        facts.push(stepped.fact);
-      }
+      const earlier = heldFact(desk);
+      const asked = applyAsk(desk.memory, ask);
+      const stepped = await runLobby(asked, lcu);
+      desk = hearAsked(stepped.memory);
+      const facts = heardFacts(earlier, stepped.fact);
 
       return {
         cue: lobbyCue(text, stepped.snapshot, facts),
@@ -108,19 +100,18 @@ export function openLobby(
   const follow: GameFollow = async (speak, signal) => {
     while (!signal.aborted) {
       const fact = await exclusive(async () => {
-        if (unsaid !== undefined) {
-          return unsaid;
+        if (desk.status === "unsaid") {
+          return desk.fact;
         }
 
-        if (memory.plan === undefined) {
+        if (desk.memory.status === "idle") {
           return undefined;
         }
 
-        const stepped = await runLobby(memory, lcu);
-        memory = stepped.memory;
-        unsaid = stepped.fact;
+        const stepped = await runLobby(desk.memory, lcu);
+        desk = pollDesk(stepped.memory, stepped.fact);
 
-        return unsaid;
+        return stepped.fact;
       });
 
       if (signal.aborted) {
@@ -135,9 +126,7 @@ export function openLobby(
 
         if (said) {
           await exclusive(async () => {
-            if (unsaid === fact) {
-              unsaid = undefined;
-            }
+            desk = markSpoken(desk, fact);
           });
         }
       }
@@ -146,7 +135,8 @@ export function openLobby(
         return;
       }
 
-      const waiting = waitingOn(memory, unsaid);
+      const waiting = deskWaiting(desk);
+
       await sleepEither(
         waiting ? lobbyPollMs : lobbyIdlePollMs,
         signal,
@@ -159,11 +149,60 @@ export function openLobby(
   return { hear, follow };
 }
 
-function waitingOn(
-  memory: LobbyMemory,
-  unsaid: LobbyFact | undefined,
-): boolean {
-  return memory.plan !== undefined || unsaid !== undefined;
+function hearCancel(desk: DeskState): DeskState {
+  return {
+    status: "idle",
+    memory: { status: "idle", champions: desk.memory.champions },
+  };
+}
+
+function hearAsked(memory: LobbyMemory): DeskState {
+  return { status: "idle", memory };
+}
+
+function pollDesk(memory: LobbyMemory, fact: LobbyFact | undefined): DeskState {
+  if (fact === undefined) {
+    return { status: "idle", memory };
+  }
+
+  return { status: "unsaid", memory, fact };
+}
+
+function markSpoken(desk: DeskState, fact: LobbyFact): DeskState {
+  if (desk.status === "unsaid" && desk.fact === fact) {
+    return { status: "idle", memory: desk.memory };
+  }
+
+  return desk;
+}
+
+function heldFact(desk: DeskState): LobbyFact | undefined {
+  if (desk.status === "unsaid") {
+    return desk.fact;
+  }
+
+  return undefined;
+}
+
+function heardFacts(
+  earlier: LobbyFact | undefined,
+  fact: LobbyFact | undefined,
+): LobbyFact[] {
+  const facts: LobbyFact[] = [];
+
+  if (earlier !== undefined) {
+    facts.push(earlier);
+  }
+
+  if (fact !== undefined) {
+    facts.push(fact);
+  }
+
+  return facts;
+}
+
+function deskWaiting(desk: DeskState): boolean {
+  return desk.status === "unsaid" || desk.memory.status === "active";
 }
 
 async function sleepEither(

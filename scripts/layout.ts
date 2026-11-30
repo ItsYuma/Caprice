@@ -254,18 +254,11 @@ export function missingNames(
   present: readonly string[],
   required: readonly string[],
 ): string[] {
+  const have = new Set(present);
   const missing: string[] = [];
 
   for (const name of required) {
-    let found = false;
-
-    for (const have of present) {
-      if (have === name) {
-        found = true;
-      }
-    }
-
-    if (!found) {
+    if (!have.has(name)) {
       missing.push(name);
     }
   }
@@ -495,7 +488,7 @@ export function configError(config: CapriceConfig): string | undefined {
     return "Pass --model-url and --model. Those are the chat endpoint and the model name.";
   }
 
-  const url = httpUrlError(config.modelUrl);
+  const url = endpointUrlError("CAPRICE_MODEL_URL", config.modelUrl);
 
   if (url !== undefined) {
     return url;
@@ -871,7 +864,7 @@ export function launchEnv(
   };
 }
 
-export const installHelp = `Download the selected bundled models and write Caprice's config.
+export const installHelp = `Write Caprice's config and launcher.
 
 Linux and macOS:
   scripts/install.sh --model-url http://your-brain/v1/chat/completions --model your-model
@@ -960,26 +953,16 @@ function prependMissing(
 ): string {
   const separator = platform === "windows" ? ";" : ":";
   const parts = path.length === 0 ? [] : path.split(separator);
+  const seen = new Set(parts);
   const front: string[] = [];
 
   for (const bin of bins) {
-    let found = false;
-
-    for (const part of parts) {
-      if (part === bin) {
-        found = true;
-      }
+    if (seen.has(bin)) {
+      continue;
     }
 
-    for (const part of front) {
-      if (part === bin) {
-        found = true;
-      }
-    }
-
-    if (!found) {
-      front.push(bin);
-    }
+    front.push(bin);
+    seen.add(bin);
   }
 
   if (front.length === 0) {
@@ -1147,10 +1130,8 @@ function tokenError(
   allowed: readonly string[],
   message: string,
 ): string | undefined {
-  for (const item of allowed) {
-    if (item === value) {
-      return undefined;
-    }
+  if (allowed.includes(value)) {
+    return undefined;
   }
 
   return message;
@@ -1176,14 +1157,6 @@ function deadlineError(name: string, value: string): string | undefined {
   return undefined;
 }
 
-function httpUrlError(value: string): string | undefined {
-  if (!isHttpUrl(value)) {
-    return "CAPRICE_MODEL_URL is not an http url";
-  }
-
-  return undefined;
-}
-
 function endpointUrlError(name: string, value: string): string | undefined {
   if (!isHttpUrl(value)) {
     return `${name} is not an http url`;
@@ -1201,17 +1174,7 @@ function retiredSpeech(engine: string): string | undefined {
 }
 
 function copyGames(games: readonly string[] | undefined): string[] {
-  const copy: string[] = [];
-
-  if (games === undefined) {
-    return copy;
-  }
-
-  for (const game of games) {
-    copy.push(game);
-  }
-
-  return copy;
+  return games === undefined ? [] : games.slice();
 }
 
 function readMode(value: JsonRecord): string {
@@ -1223,53 +1186,34 @@ function readChord(value: JsonRecord): string {
 }
 
 function readSensitivity(value: JsonRecord): number {
-  let saw = false;
-  let number: number | undefined;
+  const field = lookupField(value, "vadSensitivity");
 
-  for (const [name, field] of Object.entries(value)) {
-    if (name !== "vadSensitivity") {
-      continue;
-    }
-
-    saw = true;
-
-    if (isNumber(field)) {
-      number = field;
-    }
-  }
-
-  if (!saw) {
+  if (field.status === "missing") {
     return 40;
   }
 
   if (
-    number !== undefined &&
-    Number.isInteger(number) &&
-    number >= 0 &&
-    number <= 100
+    isNumber(field.value) &&
+    Number.isInteger(field.value) &&
+    field.value >= 0 &&
+    field.value <= 100
   ) {
-    return number;
+    return field.value;
   }
 
   return -1;
 }
 
 function readGames(value: JsonRecord): string[] {
-  let items: readonly JsonValue[] | undefined;
+  const field = lookupField(value, "enabledGames");
 
-  for (const [name, field] of Object.entries(value)) {
-    if (name === "enabledGames" && isArray(field)) {
-      items = field;
-    }
-  }
-
-  if (items === undefined) {
+  if (field.status === "missing" || !isArray(field.value)) {
     return [];
   }
 
   const games: string[] = [];
 
-  for (const item of items) {
+  for (const item of field.value) {
     if (!isString(item)) {
       return [];
     }
@@ -1311,6 +1255,9 @@ type JsonRecord = {
 type JsonValue =
   string | number | boolean | null | JsonRecord | readonly JsonValue[];
 
+type FieldLookup =
+  { status: "missing" } | { status: "present"; value: JsonValue };
+
 function isString(value: unknown): value is string {
   return Object.prototype.toString.call(value) === "[object String]";
 }
@@ -1328,36 +1275,33 @@ function isArray(value: unknown): value is readonly JsonValue[] {
 }
 
 function readString(value: JsonRecord, key: string): string | undefined {
-  for (const [name, field] of Object.entries(value)) {
-    if (name === key && isString(field)) {
-      return field;
-    }
+  const field = lookupField(value, key);
+
+  if (field.status === "present" && isString(field.value)) {
+    return field.value;
   }
 
   return undefined;
 }
 
-function readVersion(value: JsonRecord): "legacy" | "current" | "rejected" {
-  let saw = false;
-  let number: number | undefined;
-
-  for (const [name, field] of Object.entries(value)) {
-    if (name !== "version") {
-      continue;
-    }
-
-    saw = true;
-
-    if (isNumber(field)) {
-      number = field;
+function lookupField(record: JsonRecord, key: string): FieldLookup {
+  for (const [name, field] of Object.entries(record)) {
+    if (name === key) {
+      return { status: "present", value: field };
     }
   }
 
-  if (!saw) {
+  return { status: "missing" };
+}
+
+function readVersion(value: JsonRecord): "legacy" | "current" | "rejected" {
+  const field = lookupField(value, "version");
+
+  if (field.status === "missing") {
     return "legacy";
   }
 
-  if (number === configVersion) {
+  if (isNumber(field.value) && field.value === configVersion) {
     return "current";
   }
 

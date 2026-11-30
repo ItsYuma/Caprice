@@ -7,24 +7,55 @@ export type Deadline = {
   timedOut: () => boolean;
 };
 
+type DeadlineState =
+  | { readonly status: "active" }
+  | { readonly status: "cancelled" }
+  | { readonly status: "timed-out" }
+  | { readonly status: "stopped" };
+
+type ClosedDeadline = Exclude<DeadlineState, { readonly status: "active" }>;
+
 export function openDeadline(
   parent: AbortSignal,
   deadlineMs: number,
 ): Deadline {
   const controller = new AbortController();
-  let timedOut = false;
+  let state: DeadlineState = { status: "active" };
+  let timer: ReturnType<typeof setTimeout> | undefined;
 
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
+  const closeAs = (next: ClosedDeadline, abort: boolean) => {
+    switch (state.status) {
+      case "active":
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+
+        state = next;
+
+        if (abort) {
+          controller.abort();
+        }
+
+        return;
+      case "cancelled":
+      case "timed-out":
+      case "stopped":
+        return;
+      default:
+        return assertNever(state);
+    }
+  };
+
+  timer = setTimeout(() => {
+    closeAs({ status: "timed-out" }, true);
   }, deadlineMs);
 
   const onParent = () => {
-    controller.abort();
+    closeAs({ status: "cancelled" }, true);
   };
 
   if (parent.aborted) {
-    controller.abort();
+    closeAs({ status: "cancelled" }, true);
   } else {
     parent.addEventListener("abort", onParent, { once: true });
   }
@@ -34,12 +65,31 @@ export function openDeadline(
     stop() {
       clearTimeout(timer);
       parent.removeEventListener("abort", onParent);
+      closeAs({ status: "stopped" }, false);
     },
     cancelled() {
-      return parent.aborted;
+      switch (state.status) {
+        case "cancelled":
+          return true;
+        case "active":
+        case "timed-out":
+        case "stopped":
+          return false;
+        default:
+          return assertNever(state);
+      }
     },
     timedOut() {
-      return timedOut && !parent.aborted;
+      switch (state.status) {
+        case "timed-out":
+          return true;
+        case "active":
+        case "cancelled":
+        case "stopped":
+          return false;
+        default:
+          return assertNever(state);
+      }
     },
   };
 }
@@ -57,4 +107,8 @@ export function deadlineError(
   }
 
   return undefined;
+}
+
+function assertNever(value: never): never {
+  throw new Error("unexpected state", { cause: value });
 }

@@ -18,7 +18,7 @@ pub(crate) use reply::ReplyState;
 use std::mem;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -38,10 +38,9 @@ pub(crate) struct SpeechState {
 }
 
 struct SpeechShared {
-    mic: Mutex<Mic>,
+    mic: Mutex<MicState>,
     engine: Mutex<Option<LoadedModel>>,
     generation: AtomicU64,
-    abort_notice: AtomicBool,
 }
 
 struct LoadedModel {
@@ -49,16 +48,28 @@ struct LoadedModel {
     engine: Arc<UnifiedEngine>,
 }
 
-enum Mic {
+enum MicState {
     Idle,
+    Cancelled,
     Live(Box<LiveListen>),
+}
+
+enum ListenMode {
+    Parakeet {
+        feeder: Feeder,
+        engine: Arc<UnifiedEngine>,
+    },
+    Http {
+        url: String,
+        model: String,
+    },
 }
 
 struct LiveListen {
     recording: Recording,
     stop: Arc<AtomicBool>,
     watch: Option<JoinHandle<()>>,
-    feed: Option<Feeder>,
+    mode: ListenMode,
     ticket: u64,
 }
 
@@ -81,10 +92,9 @@ impl SpeechState {
     pub(crate) fn new() -> Self {
         Self {
             shared: Arc::new(SpeechShared {
-                mic: Mutex::new(Mic::Idle),
+                mic: Mutex::new(MicState::Idle),
                 engine: Mutex::new(None),
                 generation: AtomicU64::new(0),
-                abort_notice: AtomicBool::new(false),
             }),
         }
     }
@@ -95,7 +105,7 @@ pub(crate) fn speech_listen_start(
     state: &SpeechState,
 ) -> Result<(), String> {
     let _ = stt_deadline()?;
-    let _choice = stt_choice()?;
+    let choice = stt_choice()?;
     let vad_mode = crate::settings::recording_mode() == "vad";
     let sensitivity = f32::from(crate::settings::vad_sensitivity());
     let ticket = state.shared.generation.load(Ordering::Acquire);
@@ -104,28 +114,33 @@ pub(crate) fn speech_listen_start(
         drop(opened);
         return Err("listening cancelled".to_string());
     }
-    let streaming = match streaming_model(stt_choice()?) {
-        Some(path) => {
+    let mode = match choice {
+        SttChoice::Parakeet(path) => {
             let engine = engine_for(state, &path)?;
             engine.reset();
-            Some(engine)
+            if state.shared.generation.load(Ordering::Acquire) != ticket {
+                drop(opened);
+                return Err("listening cancelled".to_string());
+            }
+            ListenMode::Parakeet {
+                feeder: Feeder::start(
+                    &state.shared,
+                    Arc::clone(&engine),
+                    Arc::clone(&opened.captured),
+                    opened.sample_rate,
+                    ticket,
+                ),
+                engine,
+            }
         }
-        None => None,
+        SttChoice::Http { url, model } => ListenMode::Http { url, model },
     };
     if state.shared.generation.load(Ordering::Acquire) != ticket {
         drop(opened);
+        drop(mode);
         return Err("listening cancelled".to_string());
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let feed = streaming.map(|engine| {
-        Feeder::start(
-            &state.shared,
-            engine,
-            Arc::clone(&opened.captured),
-            opened.sample_rate,
-            ticket,
-        )
-    });
     let watch = if vad_mode {
         Some(spawn_watch(
             app.clone(),
@@ -137,118 +152,144 @@ pub(crate) fn speech_listen_start(
     } else {
         None
     };
-    let mut mic = lock(&state.shared.mic);
+    let mut mic = crate::lock(&state.shared.mic);
     if state.shared.generation.load(Ordering::Acquire) != ticket {
         drop(mic);
         drop(LiveListen {
             recording: opened,
             stop,
             watch,
-            feed,
+            mode,
             ticket,
         });
         return Err("listening cancelled".to_string());
     }
-    if !matches!(*mic, Mic::Idle) {
-        drop(mic);
-        drop(LiveListen {
-            recording: opened,
-            stop,
-            watch,
-            feed,
-            ticket,
-        });
-        return Err("already listening".to_string());
+    match mem::replace(&mut *mic, MicState::Idle) {
+        MicState::Live(existing) => {
+            *mic = MicState::Live(existing);
+            drop(mic);
+            drop(LiveListen {
+                recording: opened,
+                stop,
+                watch,
+                mode,
+                ticket,
+            });
+            Err("already listening".to_string())
+        }
+        MicState::Idle | MicState::Cancelled => {
+            *mic = MicState::Live(Box::new(LiveListen {
+                recording: opened,
+                stop,
+                watch,
+                mode,
+                ticket,
+            }));
+            Ok(())
+        }
     }
-    *mic = Mic::Live(Box::new(LiveListen {
-        recording: opened,
-        stop,
-        watch,
-        feed,
-        ticket,
-    }));
-    state.shared.abort_notice.store(false, Ordering::Release);
-    Ok(())
+}
+
+enum Heard {
+    Parakeet {
+        fed: Result<(), String>,
+        engine: Arc<UnifiedEngine>,
+    },
+    Http {
+        samples: Vec<f32>,
+        failure: Option<String>,
+        url: String,
+        model: String,
+    },
 }
 
 pub(crate) fn speech_listen_stop(state: &SpeechState) -> Result<ListenStop, String> {
     let mut live = {
-        let mut mic = lock(&state.shared.mic);
-        match mem::replace(&mut *mic, Mic::Idle) {
-            Mic::Live(live) => live,
-            Mic::Idle => {
-                if state.shared.abort_notice.swap(false, Ordering::AcqRel) {
-                    return Err("listening cancelled".to_string());
-                }
-                return Err("not listening".to_string());
-            }
+        let mut mic = crate::lock(&state.shared.mic);
+        match mem::replace(&mut *mic, MicState::Idle) {
+            MicState::Live(live) => live,
+            MicState::Cancelled => return Err("listening cancelled".to_string()),
+            MicState::Idle => return Err("not listening".to_string()),
         }
     };
     let ticket = live.ticket;
     let sample_rate = live.recording.sample_rate;
-    let streamed = live.feed.is_some();
-    let fed = live.feed.take().map(Feeder::stop);
-    let (samples, failure) = if streamed {
-        (Vec::new(), None)
-    } else {
-        capture::take_fresh(&live.recording.captured)
+    let captured = Arc::clone(&live.recording.captured);
+    let heard = match &mut live.mode {
+        ListenMode::Parakeet { feeder, engine } => {
+            let fed = feeder.stop();
+            let engine = Arc::clone(engine);
+            Heard::Parakeet { fed, engine }
+        }
+        ListenMode::Http { url, model } => {
+            let (samples, failure) = capture::take_fresh(&captured);
+            Heard::Http {
+                samples,
+                failure,
+                url: mem::take(url),
+                model: mem::take(model),
+            }
+        }
     };
     drop(live);
     if state.shared.generation.load(Ordering::Acquire) != ticket {
         return Err("listening cancelled".to_string());
     }
-    if let Some(failure) = failure {
-        return Err(failure);
-    }
-    if streamed {
-        if let Some(Err(err)) = fed {
-            return Err(err);
+    match heard {
+        Heard::Parakeet { fed, engine } => {
+            fed?;
+            if state.shared.generation.load(Ordering::Acquire) != ticket {
+                engine.cancel();
+                return Err("listening cancelled".to_string());
+            }
+            let text = engine.finish()?;
+            if state.shared.generation.load(Ordering::Acquire) != ticket {
+                return Err("listening cancelled".to_string());
+            }
+            Ok(ListenStop::Text(text))
         }
-        let engine = lock(&state.shared.engine)
-            .as_ref()
-            .map(|loaded| Arc::clone(&loaded.engine));
-        let Some(engine) = engine else {
-            return Err("parakeet stream stopped".to_string());
-        };
-        if state.shared.generation.load(Ordering::Acquire) != ticket {
-            engine.cancel();
-            return Err("listening cancelled".to_string());
-        }
-        let text = engine.finish()?;
-        if state.shared.generation.load(Ordering::Acquire) != ticket {
-            return Err("listening cancelled".to_string());
-        }
-        return Ok(ListenStop::Text(text));
-    }
-    match stt_choice()? {
-        SttChoice::Http { url, model } => Ok(ListenStop::Http(SttClip {
+        Heard::Http {
             samples,
-            rate: sample_rate,
+            failure,
             url,
             model,
-        })),
-        SttChoice::Parakeet(_) => Err("parakeet stream stopped".to_string()),
+        } => {
+            if let Some(failure) = failure {
+                return Err(failure);
+            }
+            Ok(ListenStop::Http(SttClip {
+                samples,
+                rate: sample_rate,
+                url,
+                model,
+            }))
+        }
     }
 }
 
 pub(crate) fn speech_cancel(state: &SpeechState) -> Result<(), String> {
     state.shared.generation.fetch_add(1, Ordering::AcqRel);
-    let engine = lock(&state.shared.engine)
+    let engine = crate::lock(&state.shared.engine)
         .as_ref()
         .map(|loaded| Arc::clone(&loaded.engine));
     if let Some(engine) = engine {
         engine.cancel();
     }
     let stopped = {
-        let mut mic = lock(&state.shared.mic);
-        match mem::replace(&mut *mic, Mic::Idle) {
-            Mic::Live(live) => Some(live),
-            Mic::Idle => None,
+        let mut mic = crate::lock(&state.shared.mic);
+        match mem::replace(&mut *mic, MicState::Idle) {
+            MicState::Live(live) => {
+                *mic = MicState::Cancelled;
+                Some(live)
+            }
+            kept @ (MicState::Idle | MicState::Cancelled) => {
+                *mic = kept;
+                None
+            }
         }
     };
     if let Some(live) = stopped {
         drop(live);
-        state.shared.abort_notice.store(true, Ordering::Release);
     }
     Ok(())
 }
@@ -259,6 +300,7 @@ enum SttChoice {
     Http { url: String, model: String },
 }
 
+#[cfg(test)]
 fn streaming_model(choice: SttChoice) -> Option<String> {
     match choice {
         SttChoice::Parakeet(path) => Some(path),
@@ -297,7 +339,7 @@ fn stt_choice() -> Result<SttChoice, String> {
 }
 
 fn engine_for(state: &SpeechState, path: &str) -> Result<Arc<UnifiedEngine>, String> {
-    let mut slot = lock(&state.shared.engine);
+    let mut slot = crate::lock(&state.shared.engine);
     if let Some(loaded) = slot.as_ref() {
         if loaded.path == Path::new(path) {
             return Ok(Arc::clone(&loaded.engine));
@@ -351,70 +393,6 @@ fn watch(
     }
 }
 
-pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
 #[cfg(test)]
-mod lifecycle {
-    use super::{speech_cancel, speech_listen_stop, stt_choice, SpeechState};
-    use crate::speech::test_support::{env_lock, EnvGuard};
-
-    #[test]
-    fn cancel_while_idle_can_run_twice() {
-        let state = SpeechState::new();
-        speech_cancel(&state).expect("cancel");
-        speech_cancel(&state).expect("cancel again");
-        assert_eq!(speech_listen_stop(&state).unwrap_err(), "not listening");
-    }
-
-    #[test]
-    fn an_empty_engine_is_parakeet_and_retired_names_are_rejected() {
-        let _lock = env_lock();
-        let _engine = EnvGuard::set("CAPRICE_STT_ENGINE", None);
-        let _model = EnvGuard::set("CAPRICE_STT_MODEL", None);
-        let _url = EnvGuard::set("CAPRICE_STT_URL", None);
-        assert_eq!(stt_choice().unwrap_err(), "CAPRICE_STT_MODEL is not set");
-        let _model = EnvGuard::set("CAPRICE_STT_MODEL", Some("/models/parakeet.gguf"));
-        match stt_choice().unwrap() {
-            super::SttChoice::Parakeet(path) => {
-                assert_eq!(
-                    super::streaming_model(super::SttChoice::Parakeet(path)),
-                    Some("/models/parakeet.gguf".to_string())
-                );
-            }
-            super::SttChoice::Http { .. } => panic!("http"),
-        }
-        let _engine = EnvGuard::set("CAPRICE_STT_ENGINE", Some(" bark-stream "));
-        assert_eq!(
-            stt_choice().unwrap_err(),
-            "bark-stream is retired. Use parakeet or http."
-        );
-        let _engine = EnvGuard::set("CAPRICE_STT_ENGINE", Some("onnx"));
-        assert_eq!(
-            stt_choice().unwrap_err(),
-            "onnx is retired. Use parakeet or http."
-        );
-        let _engine = EnvGuard::set("CAPRICE_STT_ENGINE", Some("http"));
-        let _url = EnvGuard::set("CAPRICE_STT_URL", None);
-        assert_eq!(stt_choice().unwrap_err(), "CAPRICE_STT_URL is not set");
-        let _url = EnvGuard::set("CAPRICE_STT_URL", Some("http://127.0.0.1/stt"));
-        let _model = EnvGuard::set("CAPRICE_STT_MODEL", Some(" remote "));
-        match stt_choice().unwrap() {
-            super::SttChoice::Http { url, model } => {
-                assert_eq!(url, "http://127.0.0.1/stt");
-                assert_eq!(model, "remote");
-                assert_eq!(
-                    super::streaming_model(super::SttChoice::Http { url, model }),
-                    None
-                );
-            }
-            super::SttChoice::Parakeet(_) => panic!("parakeet"),
-        }
-        let _engine = EnvGuard::set("CAPRICE_STT_ENGINE", Some("whisper"));
-        assert_eq!(stt_choice().unwrap_err(), "unknown speech engine: whisper");
-    }
-}
+#[path = "mod_test.rs"]
+mod tests;

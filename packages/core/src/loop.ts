@@ -22,6 +22,19 @@ const toolInput = z.object({
 
 type CallDecision = "run" | "budget";
 
+type PrimedState =
+  | {
+      readonly status: "primed";
+      readonly pending: Promise<Result<ModelOutput>>;
+    }
+  | { readonly status: "consumed" };
+
+type BudgetState =
+  | { readonly status: "open"; readonly used: number }
+  | { readonly status: "exhausted"; readonly used: number };
+
+type SettleState = "pending" | "settled";
+
 export type LoopMode = "say" | "refused";
 
 export type LoopRun = {
@@ -36,22 +49,51 @@ export type LoopRun = {
 };
 
 export async function runLoop(run: LoopRun): Promise<Result<string>> {
-  let modelAcceptTools = true;
-  let used = 0;
+  let budget: BudgetState = { status: "open", used: 0 };
   const callsById = new Map<string, ModelCall>();
   const decisions = new Map<string, CallDecision>();
   const recorded = new Set<string>();
-  let primed: Promise<Result<ModelOutput>> | undefined;
+  let primed: PrimedState = { status: "consumed" };
+
+  const acceptingTools = (): boolean => {
+    switch (budget.status) {
+      case "open":
+        return true;
+      case "exhausted":
+        return false;
+      default:
+        return assertNever(budget);
+    }
+  };
 
   const modelTurn = (signal: AbortSignal): ModelTurn => {
+    const acceptTools = acceptingTools();
+
     return {
       persona: run.persona,
       request: run.request,
-      events: copyEvents(run.events()),
-      tools: run.mode === "say" && modelAcceptTools ? toolSpecs(run.tools) : [],
-      acceptTools: modelAcceptTools,
+      events: [...run.events()],
+      tools: run.mode === "say" && acceptTools ? toolSpecs(run.tools) : [],
+      acceptTools,
       signal,
     };
+  };
+
+  const nextOutput = (signal: AbortSignal): Promise<Result<ModelOutput>> => {
+    switch (primed.status) {
+      case "primed": {
+        const pending = primed.pending;
+
+        primed = { status: "consumed" };
+
+        return pending;
+      }
+
+      case "consumed":
+        return run.model.complete(modelTurn(signal));
+      default:
+        return assertNever(primed);
+    }
   };
 
   if (!run.signal.aborted) {
@@ -59,9 +101,12 @@ export async function runLoop(run: LoopRun): Promise<Result<string>> {
       const pending = run.model.complete(modelTurn(run.signal));
 
       pending.catch(() => undefined);
-      primed = pending;
+      primed = { status: "primed", pending };
     } catch (cause) {
-      primed = Promise.resolve(fromCause(cause, "the model request failed"));
+      primed = {
+        status: "primed",
+        pending: Promise.resolve(fromCause(cause, "the model request failed")),
+      };
     }
   }
 
@@ -74,18 +119,30 @@ export async function runLoop(run: LoopRun): Promise<Result<string>> {
     run.record(call, succeeded, text);
   };
 
+  const claimCall = (): CallDecision => {
+    switch (budget.status) {
+      case "exhausted":
+        return "budget";
+      case "open": {
+        const used = budget.used + 1;
+
+        budget =
+          used >= toolTurnLimit
+            ? { status: "exhausted", used }
+            : { status: "open", used };
+
+        return "run";
+      }
+
+      default:
+        return assertNever(budget);
+    }
+  };
+
   const noteCalls = (calls: readonly ModelCall[]) => {
     for (const call of calls) {
       callsById.set(call.id, call);
-
-      if (used >= toolTurnLimit) {
-        decisions.set(call.id, "budget");
-
-        continue;
-      }
-
-      used += 1;
-      decisions.set(call.id, "run");
+      decisions.set(call.id, claimCall());
     }
   };
 
@@ -96,14 +153,7 @@ export async function runLoop(run: LoopRun): Promise<Result<string>> {
     supportedUrls: {},
     async doGenerate(options) {
       const signal = options.abortSignal ?? run.signal;
-      const pending = primed;
-
-      primed = undefined;
-
-      const output =
-        pending !== undefined
-          ? await pending
-          : await run.model.complete(modelTurn(signal));
+      const output = await nextOutput(signal);
 
       if (run.signal.aborted || options.abortSignal?.aborted) {
         throw abortError(run.signal);
@@ -198,15 +248,14 @@ export async function runLoop(run: LoopRun): Promise<Result<string>> {
         return { toolChoice: "none" as const };
       }
 
-      if (used >= toolTurnLimit) {
-        modelAcceptTools = false;
-
-        return { toolChoice: "none" as const };
+      switch (budget.status) {
+        case "exhausted":
+          return { toolChoice: "none" as const };
+        case "open":
+          return { toolChoice: "auto" as const };
+        default:
+          return assertNever(budget);
       }
-
-      modelAcceptTools = true;
-
-      return { toolChoice: "auto" as const };
     },
     onStepEnd(step) {
       for (const part of step.content) {
@@ -379,16 +428,6 @@ function findTool(tools: readonly Tool[], name: string): Tool | undefined {
   return undefined;
 }
 
-function copyEvents(events: readonly TranscriptEvent[]): TranscriptEvent[] {
-  const copy: TranscriptEvent[] = [];
-
-  for (const event of events) {
-    copy.push(event);
-  }
-
-  return copy;
-}
-
 async function untilAbort<T>(
   start: () => Promise<T>,
   signal: AbortSignal,
@@ -407,16 +446,21 @@ async function untilAbort<T>(
   }
 
   return new Promise((resolve) => {
-    let settled = false;
+    let settle: SettleState = "pending";
 
     const finish = (result: Result<T>) => {
-      if (settled) {
-        return;
-      }
+      switch (settle) {
+        case "settled":
+          return;
+        case "pending":
+          settle = "settled";
+          signal.removeEventListener("abort", onAbort);
+          resolve(result);
 
-      settled = true;
-      signal.removeEventListener("abort", onAbort);
-      resolve(result);
+          return;
+        default:
+          return assertNever(settle);
+      }
     };
 
     const onAbort = () => {
@@ -450,4 +494,8 @@ async function untilAbort<T>(
       },
     );
   });
+}
+
+function assertNever(value: never): never {
+  throw new Error("unexpected state", { cause: value });
 }

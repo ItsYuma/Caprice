@@ -38,21 +38,22 @@ Stable Bun 1.4.4 has `bun test`, `bun fmt`, and `bun check`. `bun lint` in that 
 
 ## Layout
 
-| Path                         | Owns                                              |
-| ---------------------------- | ------------------------------------------------- |
-| `packages/core`              | `Session`, `ToolLoopAgent`, `Tool`, MCP, persona  |
-| `packages/voice`             | `Listener`, `Speaker`, STT, TTS, and VAD          |
-| `packages/desktop`           | React window, `sayAndSpeak`, and which games load |
-| `packages/games/contract`    | The game plugin interface                         |
-| `packages/games/league`      | League tools, followers, and the client crate     |
-| `scripts/`                   | `install.sh`, `install.ps1`, and the dev launcher |
-| `.github/workflows`          | Tests, and the Windows release packages           |
-| `skills/`                    | Text the local model reads                        |
-| `docs/architecture.md`       | The diagram and the dependency rule               |
-| `docs/technical-directions/` | A decision later work would guess wrong without   |
-| `CAPRI.md`                   | Character facts the product may use               |
-| `MILESTONES.md`              | What is next                                      |
-| `tools/oxlint/anti-slop`     | Vendored upstream. Do not restyle it              |
+| Path                               | Owns                                              |
+| ---------------------------------- | ------------------------------------------------- |
+| `packages/core`                    | `Session`, `ToolLoopAgent`, `Tool`, MCP, persona  |
+| `packages/voice`                   | `Listener`, `Speaker`, STT, TTS, and VAD          |
+| `packages/desktop`                 | React window, `sayAndSpeak`, and which games load |
+| `packages/games/contract`          | The game plugin interface                         |
+| `packages/games/league`            | League tools, followers, and the client crate     |
+| `scripts/`                         | `install.sh`, `install.ps1`, and the dev launcher |
+| `.github/workflows`                | Tests, and the Windows release packages           |
+| `skills/`                          | Text the local model reads                        |
+| `docs/architecture.md`             | The diagram and the dependency rule               |
+| `docs/models-and-orchestration.md` | Models, transports, and the turn sequence         |
+| `docs/technical-directions/`       | A decision later work would guess wrong without   |
+| `CAPRI.md`                         | Character facts the product may use               |
+| `MILESTONES.md`                    | What is next                                      |
+| `tools/oxlint/anti-slop`           | Vendored upstream. Do not restyle it              |
 
 `packages/core` does not import `packages/voice`, `packages/desktop`, or `packages/games`. `packages/voice` does not import the other packages. A game package does not import core, voice, or desktop. The shell is the only composer. Rust opens the window. It does not own the session.
 
@@ -66,6 +67,7 @@ Update the doc that owns the fact in the same change that moves it.
 
 - A command, a package, or a working rule: `AGENTS.md`
 - A boundary or the diagram: `docs/architecture.md`
+- Models, transports, and orchestration: `docs/models-and-orchestration.md`
 - A technical decision: `docs/technical-directions/`
 - Her voice or a limit copied from the show: `CAPRI.md` and the skill under `skills/`
 - Sequence of work: `MILESTONES.md`
@@ -102,17 +104,19 @@ Anti-slop is vendored from `dmmulroy/anti-slop` at `13909c9e07590f5a85d93c627122
 
 The window talks to whatever chat endpoint the environment names. Set both of these before `bun run dev`. There is no default host, port, or model name.
 
-| Variable                   | What it is                                                                                     |
-| -------------------------- | ---------------------------------------------------------------------------------------------- |
-| `CAPRICE_MODEL_URL`        | Full URL that accepts a JSON body `{ model, messages }`                                        |
-| `CAPRICE_MODEL`            | Model name sent in that body                                                                   |
-| `CAPRICE_MODEL_API_KEY`    | Optional bearer token. Omit it when the endpoint does not need one                             |
-| `CAPRICE_MODEL_PROTOCOL`   | Empty or `text` uses the whole-reply call convention. `native` sends registered function tools |
-| `CAPRICE_MODEL_RUNTIME`    | Empty or `external` uses the endpoint as it is. `ollama` starts a configured child             |
-| `CAPRICE_MODEL_EXECUTABLE` | Program for `ollama`. Required only for that runtime                                           |
-| `CAPRICE_MCP`              | Optional JSON list of MCP servers. Empty means none                                            |
+| Variable                    | What it is                                                                                                   |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `CAPRICE_MODEL_URL`         | Full URL that accepts a JSON body `{ model, messages }`                                                      |
+| `CAPRICE_MODEL`             | Model name sent in that body                                                                                 |
+| `CAPRICE_MODEL_API_KEY`     | Optional bearer token. Omit it when the endpoint does not need one                                           |
+| `CAPRICE_MODEL_PROTOCOL`    | Empty or `text` uses the whole-reply call convention. `native` sends registered function tools               |
+| `CAPRICE_MODEL_RUNTIME`     | Empty or `external` uses the endpoint as it is. `ollama` starts a configured child                           |
+| `CAPRICE_MODEL_EXECUTABLE`  | Program for `ollama`. Required only for that runtime                                                         |
+| `CAPRICE_MODEL_DEADLINE_MS` | Optional whole milliseconds for one chat call. Empty or unset uses 60 seconds and is returned as `timeoutMs` |
+| `CAPRICE_MODEL_READY_MS`    | Optional whole milliseconds to wait until a managed runtime is ready. Empty or unset uses 60 seconds         |
+| `CAPRICE_MCP`               | Optional JSON list of MCP servers. Empty means none                                                          |
 
-The assistant turn is `ToolLoopAgent`. Text and native both go through that one loop. `defineTool` adds a Zod schema on the existing tool type. That choice is `docs/technical-directions/agent-sdk.md`.
+The assistant turn is `ToolLoopAgent`. Text and native both go through that one loop. `chatModel` posts the OpenAI-compatible JSON body through `ChatPost`. `defineTool` adds a Zod schema on the existing tool type. That choice is `docs/technical-directions/agent-sdk.md`. `openCaprice` returns MCP's `close`, and desktop closes those connections on settings reload and unmount.
 
 Inside the Tauri window, Rust reads the URL, the model name, and the bearer token. The page calls `model_complete` with the chat body and a request id, and `model_cancel` with that id. `model_endpoint` returns the model, the protocol, and the timeout. A managed runtime stops only a child it started and does not download model files. A page opened outside Tauri gets the same names through Vite and posts with `postJson`, so that endpoint must allow the page origin. `postJson` is the browser fetch for a JSON body. It sets `content-type: application/json`, and `Authorization: Bearer` when the key is non-empty. Spoken audio outside the window uses `postSpeech`, because the response is bytes. `packages/core` does not read the environment and does not open files.
 
@@ -120,7 +124,7 @@ Inside the Tauri window, Rust reads the URL, the model name, and the bearer toke
 
 ## Voice
 
-Hold Alt+Space or Ctrl+Space. Release to send. A tap does not send. Listening starts after `talkHoldDelay` in `packages/desktop/src/talk.ts`. The chords are `talkChords` in that file. The page is parked off-screen, so it never has focus. The shell hears those chords with the same global hook Handy uses, and it swallows them before the focused app sees them. That choice is `docs/technical-directions/talk-chord.md`. On macOS the hook needs Accessibility. On Linux it reads evdev, so the user needs the `input` group, and swallowing the chord needs write access to `/dev/uinput`. Without that, a window manager can still take Alt+Space. WebKitGTK does not matter for speech.
+Hold Alt+Space or Ctrl+Space. Release to send. A tap does not send. The shell waits `TALK_HOLD` (200 ms) in `packages/desktop/src-tauri/src/talk_keys.rs`, then emits `talk-press`. The page calls `pressNow`, so listening starts on that event. `talkHoldDelay` in `packages/desktop/src/talk.ts` is the same wait when a focused page uses `press`. The chords are `talkChords` in that file. The page is parked off-screen, so it never has focus. The shell hears those chords with the same global hook Handy uses, and it swallows them before the focused app sees them. That choice is `docs/technical-directions/talk-chord.md`. On macOS the hook needs Accessibility. On Linux it reads evdev, so the user needs the `input` group, and swallowing the chord needs write access to `/dev/uinput`. Without that, a window manager can still take Alt+Space. WebKitGTK does not matter for speech.
 
 Nothing is drawn on the work area. The icon sits in the system tray, which Windows keeps at the end of the taskbar. The presence page runs in a window parked off that area so speech and League keep their timers. The tray menu is Settings, Stop, and Quit. Settings opens a decorated window. That choice is `docs/technical-directions/tray-presence.md`.
 
@@ -145,6 +149,6 @@ Empty or `parakeet` loads one Parakeet GGUF through transcribe.cpp and feeds it 
 
 `league_live` and `league_lcu` are the League tools. They live in `@caprice/league`. Desktop loads that package when `games_detected` finds the client or `enabledGames` includes `league`. The model sees `skills/host` from `## Contract` and `skills/league` from `## Play`, after the voice. A call is the whole reply, and the session runs it. The result is a host line the model answers from. A turn stops after four calls.
 
-Rust calls `127.0.0.1` only, from `packages/games/league/rust`. `league_live` is the Live Client Data API on port 2999. `league_lcu` is the League client API. The port and the token come from the running client: its command line, then its lockfile. On Windows the command line is `LeagueClientUx.exe`, and the lockfile is also checked under the usual Riot folders on `C` through `H`. `CAPRICE_LEAGUE_LOCKFILE` is that lockfile when the install is somewhere else. The token is not shown to the model. Outside the Tauri window the tools are not loaded. While the Tauri window is open, the league package polls `/liveclientdata/allgamedata` through that same command. A new fact — the match starting or ending, your kill, death, or multikill, an objective, or one note that someone is fed or feeding — is spoken as one line that mocks or cheers, with tools refused. She does not talk over the host. The line is not saved in the thread. A dropped client is silence. On Summoner's Rift, a dragon, the voidgrubs, the herald, or baron before they can exist is ignored. Opening a match that is already past a minute and a half does not replay it.
+Rust calls `127.0.0.1` only, from `packages/games/league/rust`. `league_live` is the Live Client Data API on port 2999. `league_lcu` is the League client API. The port and the token come from the running client: its command line, then its lockfile. On Windows the command line is `LeagueClientUx.exe`, and the lockfile is also checked under the usual Riot folders on `C` through `H`. `CAPRICE_LEAGUE_LOCKFILE` is that lockfile when the install is somewhere else. The token is not shown to the model. Outside the Tauri window the tools are not loaded. While the Tauri window is open, `@caprice/league` polls `/liveclientdata/allgamedata` through that same command, and `lobbyDesk.follow` polls the client. Desktop runs both followers through `openMatchRemarks`. A new fact — the match starting or ending, your kill, death, or multikill, an objective, or one note that someone is fed or feeding — is spoken as one line that mocks or cheers, with tools refused. She does not talk over the host. The line is not saved in the thread. A dropped client is silence. On Summoner's Rift, a dragon, the voidgrubs, the herald, or baron before they can exist is ignored. Opening a match that is already past a minute and a half does not replay it.
 
-A spoken queue, cancel, accept, ban, or pick is parsed and sent by the league package. She answers that command with tools refused, and the exchange is kept. A later step from that plan is spoken like a live-match line and is not kept. That choice is `docs/technical-directions/lobby-plan.md`.
+A spoken queue, cancel, accept, ban, or pick is parsed and sent by `@caprice/league`. Desktop routes that sentence through `GamePlugin.hear`. She answers that command with tools refused, and the exchange is kept. A later step from that plan is spoken through `openMatchRemarks` and is not kept. That choice is `docs/technical-directions/lobby-plan.md`.

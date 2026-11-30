@@ -5,24 +5,62 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::Sample;
 
 use super::limit::recording_samples;
-use super::lock;
+use crate::lock;
 
 pub(super) struct Captured {
-    samples: Vec<f32>,
-    failure: Option<String>,
+    state: CaptureState,
+}
+
+enum CaptureState {
+    Recording(Vec<f32>),
+    Failed { samples: Vec<f32>, message: String },
+}
+
+impl CaptureState {
+    fn push_sample(self, sample: f32, max: usize) -> (Self, bool) {
+        match self {
+            Self::Failed { samples, message } => (Self::Failed { samples, message }, false),
+            Self::Recording(mut samples) => {
+                if samples.len() >= max {
+                    (
+                        Self::Failed {
+                            samples,
+                            message: "recording is too long".to_string(),
+                        },
+                        false,
+                    )
+                } else {
+                    samples.push(sample);
+                    (Self::Recording(samples), true)
+                }
+            }
+        }
+    }
+
+    fn note_failure(self, message: String) -> Self {
+        match self {
+            Self::Recording(samples) => Self::Failed { samples, message },
+            failed @ Self::Failed { .. } => failed,
+        }
+    }
 }
 
 #[cfg(test)]
 impl Captured {
     pub(super) fn from_samples(samples: &[f32]) -> Self {
         Self {
-            samples: samples.to_vec(),
-            failure: None,
+            state: CaptureState::Recording(samples.to_vec()),
         }
     }
 
     pub(super) fn replace(&mut self, samples: &[f32]) {
-        self.samples = samples.to_vec();
+        let next = samples.to_vec();
+        match &mut self.state {
+            CaptureState::Recording(stored) => *stored = next,
+            CaptureState::Failed {
+                samples: stored, ..
+            } => *stored = next,
+        }
     }
 }
 
@@ -50,8 +88,7 @@ pub(super) fn open_input() -> Result<Recording, String> {
     let channels = usize::from(supported.channels());
     let sample_format = supported.sample_format();
     let captured = Arc::new(Mutex::new(Captured {
-        samples: Vec::new(),
-        failure: None,
+        state: CaptureState::Recording(Vec::new()),
     }));
     let stream = build_stream(
         &device,
@@ -72,22 +109,33 @@ pub(super) fn open_input() -> Result<Recording, String> {
 
 pub(super) fn take_fresh(captured: &Mutex<Captured>) -> (Vec<f32>, Option<String>) {
     let mut guard = lock(captured);
-    (mem::take(&mut guard.samples), guard.failure.clone())
+    match &mut guard.state {
+        CaptureState::Recording(samples) => (mem::take(samples), None),
+        CaptureState::Failed { samples, message } => (mem::take(samples), Some(message.clone())),
+    }
 }
 
 pub(super) fn capture_failure(captured: &Mutex<Captured>) -> Option<String> {
-    lock(captured).failure.clone()
+    match &lock(captured).state {
+        CaptureState::Failed { message, .. } => Some(message.clone()),
+        CaptureState::Recording(_) => None,
+    }
 }
 
 pub(super) fn captured_len(captured: &Mutex<Captured>) -> usize {
-    lock(captured).samples.len()
+    match &lock(captured).state {
+        CaptureState::Recording(samples) | CaptureState::Failed { samples, .. } => samples.len(),
+    }
 }
 
 pub(super) fn copy_range(captured: &Mutex<Captured>, start: usize, end: usize) -> Vec<f32> {
     let guard = lock(captured);
-    let end = end.min(guard.samples.len());
+    let samples = match &guard.state {
+        CaptureState::Recording(samples) | CaptureState::Failed { samples, .. } => samples,
+    };
+    let end = end.min(samples.len());
     let start = start.min(end);
-    guard.samples[start..end].to_vec()
+    samples[start..end].to_vec()
 }
 
 fn build_stream(
@@ -183,22 +231,16 @@ where
 
 fn push_sample(captured: &Mutex<Captured>, sample: f32, max: usize) -> bool {
     let mut guard = lock(captured);
-    if guard.failure.is_some() {
-        return false;
-    }
-    if guard.samples.len() >= max {
-        guard.failure = Some("recording is too long".to_string());
-        return false;
-    }
-    guard.samples.push(sample);
-    true
+    let state = mem::replace(&mut guard.state, CaptureState::Recording(Vec::new()));
+    let (next, accepted) = state.push_sample(sample, max);
+    guard.state = next;
+    accepted
 }
 
 fn note_failure(captured: &Mutex<Captured>, message: String) {
     let mut guard = lock(captured);
-    if guard.failure.is_none() {
-        guard.failure = Some(message);
-    }
+    let state = mem::replace(&mut guard.state, CaptureState::Recording(Vec::new()));
+    guard.state = state.note_failure(message);
 }
 
 #[cfg(test)]

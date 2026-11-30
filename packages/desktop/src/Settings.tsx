@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 
+import { isMessage } from "./json.ts";
 import {
   gamesFromText,
   gamesText,
@@ -22,68 +23,83 @@ export type SettingsFormProps = {
   onDirectory: (directory: string) => void;
 };
 
+type SettingsPageState =
+  | { readonly status: "loading" }
+  | { readonly status: "error"; readonly message: string }
+  | {
+      readonly status: "ready";
+      readonly settings: CapriceSettings;
+      readonly models: readonly ModelEntry[];
+      readonly problem: string;
+    };
+
+type LifecycleState = "mounted" | "disposed";
+
 export function SettingsPage() {
-  const [settings, setSettings] = useState<CapriceSettings | undefined>(
-    undefined,
-  );
-
-  const [models, setModels] = useState<ModelEntry[]>([]);
-
-  const [problem, setProblem] = useState("");
+  const [view, setView] = useState<SettingsPageState>({ status: "loading" });
 
   useEffect(() => {
-    let alive = true;
+    let life: LifecycleState = "mounted";
 
     void loadSettings().then(
       (loaded) => {
-        if (!alive) {
+        if (life === "disposed") {
           return;
         }
 
-        setSettings(loaded.settings);
-        setModels(loaded.models);
-        setProblem("");
+        setView({
+          status: "ready",
+          settings: loaded.settings,
+          models: loaded.models,
+          problem: "",
+        });
       },
       (cause: unknown) => {
-        if (!alive) {
+        if (life === "disposed") {
           return;
         }
 
-        setProblem(failureText(cause));
+        setView({ status: "error", message: failureText(cause) });
       },
     );
 
     return () => {
-      alive = false;
+      life = "disposed";
     };
   }, []);
 
-  if (settings === undefined) {
+  if (view.status !== "ready") {
+    const message = view.status === "error" ? view.message : "";
+
     return (
       <main className="settings">
-        <p>{problem.length > 0 ? problem : "Loading settings"}</p>
+        <p>{message.length > 0 ? message : "Loading settings"}</p>
       </main>
     );
   }
 
   return (
     <SettingsForm
-      settings={settings}
-      models={models}
-      problem={problem}
+      settings={view.settings}
+      models={view.models}
+      problem={view.problem}
       onDirectory={(directory) => {
-        void loadModels(directory).then(setModels, (cause: unknown) => {
-          setProblem(failureText(cause));
-        });
+        void loadModels(directory).then(
+          (models) => {
+            setView((current) => withModels(current, models));
+          },
+          (cause: unknown) => {
+            setView((current) => withProblem(current, failureText(cause)));
+          },
+        );
       }}
       onSave={(next) => {
         void saveSettings(next).then(
           (saved) => {
-            setSettings(saved);
-            setProblem("");
+            setView((current) => withSaved(current, saved));
           },
           (cause: unknown) => {
-            setProblem(failureText(cause));
+            setView((current) => withProblem(current, failureText(cause)));
           },
         );
       }}
@@ -386,6 +402,54 @@ function ModelList(props: {
   );
 }
 
+function withModels(
+  current: SettingsPageState,
+  models: readonly ModelEntry[],
+): SettingsPageState {
+  if (current.status !== "ready") {
+    return current;
+  }
+
+  return {
+    status: "ready",
+    settings: current.settings,
+    models,
+    problem: current.problem,
+  };
+}
+
+function withProblem(
+  current: SettingsPageState,
+  problem: string,
+): SettingsPageState {
+  if (current.status !== "ready") {
+    return current;
+  }
+
+  return {
+    status: "ready",
+    settings: current.settings,
+    models: current.models,
+    problem,
+  };
+}
+
+function withSaved(
+  current: SettingsPageState,
+  settings: CapriceSettings,
+): SettingsPageState {
+  if (current.status !== "ready") {
+    return current;
+  }
+
+  return {
+    status: "ready",
+    settings,
+    models: current.models,
+    problem: "",
+  };
+}
+
 function withDirectory(
   settings: CapriceSettings,
   directory: string,
@@ -501,10 +565,6 @@ function failureText(cause: unknown): string {
   }
 
   return "settings could not be saved";
-}
-
-function isMessage(cause: unknown): cause is string {
-  return Object.prototype.toString.call(cause) === "[object String]";
 }
 
 async function saveSettings(

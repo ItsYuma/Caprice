@@ -1,3 +1,12 @@
+import {
+  isArray,
+  isPlainObject,
+  readBoolean,
+  readNumber,
+  readString,
+  readStringList,
+} from "./json.ts";
+
 export const settingsEvent = "caprice-settings";
 
 export type RecordingMode = "hold" | "vad";
@@ -136,7 +145,7 @@ export function isCapriceSettings(value: unknown): value is CapriceSettings {
     return false;
   }
 
-  return readGames(value) !== undefined;
+  return readStringList(value, "enabledGames") !== undefined;
 }
 
 export function isModelList(value: unknown): value is ModelEntry[] {
@@ -187,13 +196,6 @@ export function replyEngineOf(engine: string): ReplyEngine {
   return "http";
 }
 
-type JsonRecord = {
-  readonly [key: string]: JsonValue;
-};
-
-type JsonValue =
-  string | number | boolean | null | JsonRecord | readonly JsonValue[];
-
 function isModelEntry(value: unknown): value is ModelEntry {
   if (!isPlainObject(value)) {
     return false;
@@ -204,7 +206,7 @@ function isModelEntry(value: unknown): value is ModelEntry {
   const bytes = readNumber(value, "bytes");
   const loadable = readBoolean(value, "loadable");
   const streaming = readBoolean(value, "streaming");
-  const languages = readGames(value, "languages");
+  const languages = readStringList(value, "languages");
 
   if (
     readString(value, "id") === undefined ||
@@ -234,83 +236,4 @@ function isFamily(value: string): value is ModelFamily {
   }
 
   return false;
-}
-
-function isPlainObject(value: unknown): value is JsonRecord {
-  return Object.prototype.toString.call(value) === "[object Object]";
-}
-
-function isArray(value: unknown): value is readonly JsonValue[] {
-  return Object.prototype.toString.call(value) === "[object Array]";
-}
-
-function isString(value: unknown): value is string {
-  return Object.prototype.toString.call(value) === "[object String]";
-}
-
-function isNumber(value: unknown): value is number {
-  return Object.prototype.toString.call(value) === "[object Number]";
-}
-
-function isBoolean(value: unknown): value is boolean {
-  return Object.prototype.toString.call(value) === "[object Boolean]";
-}
-
-function readString(value: JsonRecord, key: string): string | undefined {
-  for (const [name, field] of Object.entries(value)) {
-    if (name === key && isString(field)) {
-      return field;
-    }
-  }
-
-  return undefined;
-}
-
-function readNumber(value: JsonRecord, key: string): number | undefined {
-  for (const [name, field] of Object.entries(value)) {
-    if (name === key && isNumber(field)) {
-      return field;
-    }
-  }
-
-  return undefined;
-}
-
-function readBoolean(value: JsonRecord, key: string): boolean | undefined {
-  for (const [name, field] of Object.entries(value)) {
-    if (name === key && isBoolean(field)) {
-      return field;
-    }
-  }
-
-  return undefined;
-}
-
-function readGames(
-  value: JsonRecord,
-  key = "enabledGames",
-): string[] | undefined {
-  let items: readonly JsonValue[] | undefined;
-
-  for (const [name, field] of Object.entries(value)) {
-    if (name === key && isArray(field)) {
-      items = field;
-    }
-  }
-
-  if (items === undefined) {
-    return undefined;
-  }
-
-  const games: string[] = [];
-
-  for (const item of items) {
-    if (!isString(item)) {
-      return undefined;
-    }
-
-    games.push(item);
-  }
-
-  return games;
 }

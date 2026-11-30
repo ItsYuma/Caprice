@@ -32,13 +32,7 @@ export async function sayAndSpeak(
     return fail("cancelled");
   }
 
-  const onAbort = () => {
-    session.cancel();
-  };
-
-  signal.addEventListener("abort", onAbort, { once: true });
-
-  try {
+  return withSessionAbort(session, signal, async () => {
     const line = await timed(pace, "reply", () => session.say(hostText));
 
     if (!line.ok) {
@@ -63,9 +57,7 @@ export async function sayAndSpeak(
     }
 
     return line;
-  } finally {
-    signal.removeEventListener("abort", onAbort);
-  }
+  });
 }
 
 export async function directAndSpeak(
@@ -83,13 +75,7 @@ export async function directAndSpeak(
     return fail("cancelled");
   }
 
-  const onAbort = () => {
-    session.cancel();
-  };
-
-  signal.addEventListener("abort", onAbort, { once: true });
-
-  try {
+  return withSessionAbort(session, signal, async () => {
     const line = await timed(pace, "reply", () =>
       session.direct(hostText, cue, fallback),
     );
@@ -118,9 +104,7 @@ export async function directAndSpeak(
     }
 
     return line;
-  } finally {
-    signal.removeEventListener("abort", onAbort);
-  }
+  });
 }
 
 export async function listenAndSay(
@@ -176,13 +160,7 @@ export async function remarkAndSpeak(
     return false;
   }
 
-  const onAbort = () => {
-    session.cancel();
-  };
-
-  signal.addEventListener("abort", onAbort, { once: true });
-
-  try {
+  return withSessionAbort(session, signal, async () => {
     const line = await session.notice(cue);
 
     if (signal.aborted) {
@@ -205,9 +183,7 @@ export async function remarkAndSpeak(
     }
 
     return true;
-  } finally {
-    signal.removeEventListener("abort", onAbort);
-  }
+  });
 }
 
 function fallbackWords(line: Result<AssistantEvent>, fallback: string): string {
@@ -300,14 +276,14 @@ async function voiced(
 
   pace.note.begin("voice");
   const started = pace.now();
-  let closed = false;
+  let mark: VoiceMarkState = "open";
 
   const stop = pace.watchVoice((ms) => {
-    if (closed) {
+    if (mark === "closed") {
       return;
     }
 
-    closed = true;
+    mark = "closed";
     pace.note.end("voice", ms);
   });
 
@@ -316,8 +292,29 @@ async function voiced(
   } finally {
     stop();
 
-    if (!closed) {
+    if (mark === "open") {
+      mark = "closed";
       pace.note.end("voice", Math.max(0, pace.now() - started));
     }
+  }
+}
+
+type VoiceMarkState = "open" | "closed";
+
+async function withSessionAbort<T>(
+  session: Session,
+  signal: AbortSignal,
+  run: () => Promise<T>,
+): Promise<T> {
+  const onAbort = () => {
+    session.cancel();
+  };
+
+  signal.addEventListener("abort", onAbort, { once: true });
+
+  try {
+    return await run();
+  } finally {
+    signal.removeEventListener("abort", onAbort);
   }
 }

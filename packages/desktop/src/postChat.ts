@@ -7,6 +7,8 @@ import {
 } from "@caprice/core";
 import { invoke } from "@tauri-apps/api/core";
 
+import { isString } from "./json.ts";
+
 export type ModelCommand = {
   complete: (body: string, requestId: string) => Promise<string>;
   cancel: (requestId: string) => Promise<void>;
@@ -53,15 +55,20 @@ async function invokeBody(
   deadlineMs: number,
 ): Promise<string> {
   const deadline = openDeadline(signal, deadlineMs);
-  let started = false;
-  let cancelSent = false;
+  let dispatch: DispatchState = { status: "pending" };
 
   const cancel = () => {
-    if (!started || cancelSent) {
-      return;
-    }
+    switch (dispatch.status) {
+      case "pending":
+      case "cancelled":
+        return;
+      case "in-flight":
+        dispatch = { status: "cancelled" };
 
-    cancelSent = true;
+        break;
+      default:
+        assertNever(dispatch);
+    }
 
     try {
       void command.cancel(requestId).then(
@@ -84,7 +91,7 @@ async function invokeBody(
 
     try {
       pending = command.complete(body, requestId);
-      started = true;
+      dispatch = { status: "in-flight" };
     } catch (cause) {
       if (cause instanceof Error && cause.message.length > 0) {
         throw cause;
@@ -109,14 +116,20 @@ function firstResult(
   reason: () => Error | undefined,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
-    let settled = false;
+    let settle: SettleState = "pending";
 
     const finish = (value: string | undefined, error: Error | undefined) => {
-      if (settled) {
-        return;
+      switch (settle) {
+        case "settled":
+          return;
+        case "pending":
+          settle = "settled";
+
+          break;
+        default:
+          assertNever(settle);
       }
 
-      settled = true;
       signal.removeEventListener("abort", onAbort);
 
       if (error !== undefined) {
@@ -167,6 +180,13 @@ function firstResult(
   });
 }
 
-function isString(cause: unknown): cause is string {
-  return Object.prototype.toString.call(cause) === "[object String]";
+type DispatchState =
+  | { readonly status: "pending" }
+  | { readonly status: "in-flight" }
+  | { readonly status: "cancelled" };
+
+type SettleState = "pending" | "settled";
+
+function assertNever(state: never): never {
+  throw new Error(`unexpected dispatch state ${String(state)}`);
 }

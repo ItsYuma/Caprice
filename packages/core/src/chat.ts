@@ -1,9 +1,9 @@
-import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
+import { z } from "zod";
 
 import { interpretTextReply } from "./call.ts";
 import { modelDeadlineMs } from "./deadline.ts";
 import { type ModelProtocol } from "./modelClient.ts";
-import { fail, fromCause, ok, tryCatch, type Result } from "./result.ts";
+import { fromCause, ok, type Result } from "./result.ts";
 import type { Model, ModelCall, ModelOutput, ModelTurn } from "./session.ts";
 import { toolGuide, type ToolSpec } from "./tool.ts";
 import type { TranscriptEvent } from "./transcript.ts";
@@ -33,12 +33,15 @@ type NativeMessage =
   | { role: "assistant"; content: null; tool_calls: WireCall[] }
   | { role: "tool"; tool_call_id: string; content: string };
 
-type JsonRecord = {
-  readonly [key: string]: JsonValue;
-};
+const jsonValue = z.json();
 
-type JsonValue =
-  string | number | boolean | null | JsonRecord | readonly JsonValue[];
+const jsonObject = z.record(z.string(), jsonValue);
+
+const textValue = z.string();
+
+const namedInput = z.looseObject({
+  input: z.string(),
+});
 
 export function chatModel(
   model: string,
@@ -50,30 +53,29 @@ export function chatModel(
 
   return {
     async complete(turn) {
-      const posted = await carryProvider(
-        requestValue(model, protocol, turn),
+      const posted = await post(
+        requestBody(model, protocol, turn),
         turn.signal,
-        post,
         deadlineMs,
-        model,
       );
 
       if (!posted.ok) {
         return posted;
       }
 
-      const parsed = await tryCatch(
-        parseOutput(posted.value, protocol, offeredNames(turn.tools)),
-        "the model request failed",
+      const output = readOutput(
+        posted.value,
+        protocol,
+        offeredNames(turn.tools),
       );
 
-      if (!parsed.ok || protocol !== "text" || parsed.value.kind !== "calls") {
-        return parsed;
+      if (!output.ok || protocol !== "text" || output.value.kind !== "calls") {
+        return output;
       }
 
       const calls: ModelCall[] = [];
 
-      for (const call of parsed.value.calls) {
+      for (const call of output.value.calls) {
         textCalls += 1;
         calls.push({
           id: `text-${textCalls}`,
@@ -124,130 +126,41 @@ export function toolInputFromArguments(raw: string): string {
     return "";
   }
 
-  try {
-    const parsed: unknown = JSON.parse(trimmed);
+  const parsed = readJsonValue(trimmed);
 
-    if (isString(parsed)) {
-      return parsed;
-    }
-
-    if (isPlainObject(parsed)) {
-      const input = readString(parsed, "input");
-
-      if (input !== undefined) {
-        return input;
-      }
-    }
-  } catch {
+  if (parsed === undefined) {
     return raw;
+  }
+
+  const text = textValue.safeParse(parsed);
+
+  if (text.success) {
+    return text.data;
+  }
+
+  const record = namedInput.safeParse(parsed);
+
+  if (record.success) {
+    return record.data.input;
   }
 
   return raw;
 }
 
-const relayBase = "caprice://relay";
-
-function requestValue(
-  model: string,
-  protocol: ModelProtocol,
-  turn: ModelTurn,
-): JsonRecord {
-  const parsed: unknown = JSON.parse(requestBody(model, protocol, turn));
-
-  if (!isPlainObject(parsed)) {
-    throw new Error("the model request failed");
-  }
-
-  return parsed;
-}
-
-async function carryProvider(
-  wire: JsonRecord,
-  signal: AbortSignal,
-  post: ChatPost,
-  deadlineMs: number,
-  model: string,
-): Promise<Result<string>> {
-  let received = false;
-  let responseText = "";
-  let postError: Error | undefined;
-
-  const provider = createOpenAICompatible({
-    name: "caprice",
-    baseURL: relayBase,
-    fetch: relayFetch(
-      async (body, requestSignal) => {
-        const posted = await post(body, requestSignal, deadlineMs);
-
-        if (!posted.ok) {
-          postError = posted.error;
-
-          throw posted.error;
-        }
-
-        received = true;
-        responseText = posted.value;
-
-        return posted.value;
-      },
-      signal,
-      JSON.stringify(wire),
-    ),
-  });
-
-  try {
-    await provider.languageModel(model).doGenerate({
-      prompt: [
-        {
-          role: "user",
-          content: [{ type: "text", text: " " }],
-        },
-      ],
-      abortSignal: signal,
-    });
-  } catch (cause) {
-    if (postError !== undefined) {
-      return { ok: false, error: postError };
-    }
-
-    if (!received) {
-      return fromCause(cause, "the model request failed");
-    }
-  }
-
-  if (!received) {
-    return fail("the model request failed");
-  }
-
-  return ok(responseText);
-}
-
-function relayFetch(
-  send: (body: string, signal: AbortSignal) => Promise<string>,
-  signal: AbortSignal,
-  body: string,
-): typeof fetch {
-  const relay = async (
-    _input: Parameters<typeof fetch>[0],
-    init?: Parameters<typeof fetch>[1],
-  ) => {
-    const text = await send(body, init?.signal ?? signal);
-
-    return new Response(text, {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
-  };
-
-  return Object.assign(relay, { preconnect: globalThis.fetch.preconnect });
-}
-
-async function parseOutput(
+function readOutput(
   body: string,
   protocol: ModelProtocol,
   offered: readonly string[],
-): Promise<ModelOutput> {
-  return readModelOutput(body, protocol, offered);
+): Result<ModelOutput> {
+  try {
+    return ok(readModelOutput(body, protocol, offered));
+  } catch (cause) {
+    if (cause instanceof Error) {
+      return { ok: false, error: cause };
+    }
+
+    return fromCause(cause, "the model request failed");
+  }
 }
 
 function readModelOutput(
@@ -255,44 +168,44 @@ function readModelOutput(
   protocol: ModelProtocol,
   offered: readonly string[],
 ): ModelOutput {
-  const parsed: unknown = JSON.parse(body);
+  const root = jsonObject.safeParse(JSON.parse(body));
 
-  if (!isPlainObject(parsed)) {
+  if (!root.success) {
     throw new Error("model response is not an object");
   }
 
-  const choices = readObjects(parsed, "choices");
+  const choices = objectsFrom(root.data.choices);
   const first = choices[0];
 
   if (first === undefined) {
     throw new Error("model response has no choices");
   }
 
-  const message = readObject(first, "message");
+  const message = jsonObject.safeParse(first.message);
 
-  if (message === undefined) {
+  if (!message.success) {
     throw new Error("model response has no message");
   }
 
   if (protocol === "native") {
-    const calls = readNativeCalls(message);
+    const calls = readNativeCalls(message.data);
 
     if (calls.length > 0) {
       return { kind: "calls", calls };
     }
   }
 
-  const content = readString(message, "content");
+  const content = textValue.safeParse(message.data.content);
 
-  if (content === undefined) {
+  if (!content.success) {
     throw new Error("model response has no content");
   }
 
   if (protocol === "text") {
-    return outputFromText(content, offered);
+    return outputFromText(content.data, offered);
   }
 
-  return { kind: "message", text: content };
+  return { kind: "message", text: content.data };
 }
 
 function outputFromText(
@@ -311,56 +224,90 @@ function outputFromText(
   };
 }
 
-function readNativeCalls(message: JsonRecord): ModelCall[] {
+function readNativeCalls(message: z.infer<typeof jsonObject>): ModelCall[] {
   const calls: ModelCall[] = [];
   let index = 0;
 
-  for (const item of readObjects(message, "tool_calls")) {
-    const fn = readObject(item, "function");
+  for (const item of objectsFrom(message.tool_calls)) {
+    const fn = jsonObject.safeParse(item.function);
 
-    if (fn === undefined) {
+    if (!fn.success) {
       continue;
     }
 
-    const name = readString(fn, "name") ?? "";
+    const name = textValue.safeParse(fn.data.name);
 
-    if (name.length === 0) {
+    if (!name.success || name.data.length === 0) {
       continue;
     }
 
-    const id = readString(item, "id") ?? "";
+    const id = textValue.safeParse(item.id);
 
     index += 1;
     calls.push({
-      id: id.length > 0 ? id : `tool-${index}`,
-      name,
-      input: toolInput(fn),
+      id: id.success && id.data.length > 0 ? id.data : `tool-${index}`,
+      name: name.data,
+      input: argumentInput(fn.data.arguments),
     });
   }
 
   return calls;
 }
 
-function toolInput(fn: JsonRecord): string {
-  const raw = readString(fn, "arguments");
+function argumentInput(value: z.infer<typeof jsonValue> | undefined): string {
+  const raw = textValue.safeParse(value);
 
-  if (raw !== undefined) {
-    return toolInputFromArguments(raw);
+  if (raw.success) {
+    return toolInputFromArguments(raw.data);
   }
 
-  const object = readObject(fn, "arguments");
+  const object = jsonObject.safeParse(value);
 
-  if (object === undefined) {
+  if (!object.success) {
     return "";
   }
 
-  const input = readString(object, "input");
+  const input = textValue.safeParse(object.data.input);
 
-  if (input !== undefined) {
-    return input;
+  if (input.success) {
+    return input.data;
   }
 
-  return JSON.stringify(object);
+  return JSON.stringify(object.data);
+}
+
+function objectsFrom(value: z.infer<typeof jsonValue> | undefined) {
+  const listed = z.array(jsonValue).safeParse(value);
+
+  if (!listed.success) {
+    return [];
+  }
+
+  const items: z.infer<typeof jsonObject>[] = [];
+
+  for (const item of listed.data) {
+    const parsed = jsonObject.safeParse(item);
+
+    if (parsed.success) {
+      items.push(parsed.data);
+    }
+  }
+
+  return items;
+}
+
+function readJsonValue(text: string): z.infer<typeof jsonValue> | undefined {
+  try {
+    const parsed = jsonValue.safeParse(JSON.parse(text));
+
+    if (!parsed.success) {
+      return undefined;
+    }
+
+    return parsed.data;
+  } catch {
+    return undefined;
+  }
 }
 
 function textMessages(turn: ModelTurn): TextMessage[] {
@@ -453,11 +400,11 @@ function withRequest(
   if (request.length > 0) {
     for (const event of events) {
       if (event.kind === "user" && event.text === request) {
-        return copyEvents(events);
+        return [...events];
       }
     }
   } else {
-    return copyEvents(events);
+    return [...events];
   }
 
   const next: TranscriptEvent[] = [{ kind: "user", text: request }];
@@ -526,64 +473,4 @@ function offeredNames(tools: readonly ToolSpec[]): string[] {
   }
 
   return names;
-}
-
-function copyEvents(events: readonly TranscriptEvent[]): TranscriptEvent[] {
-  const copy: TranscriptEvent[] = [];
-
-  for (const event of events) {
-    copy.push(event);
-  }
-
-  return copy;
-}
-
-function isString(value: unknown): value is string {
-  return Object.prototype.toString.call(value) === "[object String]";
-}
-
-function isPlainObject(value: unknown): value is JsonRecord {
-  return Object.prototype.toString.call(value) === "[object Object]";
-}
-
-function readString(value: JsonRecord, key: string): string | undefined {
-  for (const [name, field] of Object.entries(value)) {
-    if (name === key && isString(field)) {
-      return field;
-    }
-  }
-
-  return undefined;
-}
-
-function readObject(value: JsonRecord, key: string): JsonRecord | undefined {
-  for (const [name, field] of Object.entries(value)) {
-    if (name === key && isPlainObject(field)) {
-      return field;
-    }
-  }
-
-  return undefined;
-}
-
-function readObjects(value: JsonRecord, key: string): JsonRecord[] {
-  for (const [name, field] of Object.entries(value)) {
-    if (name !== key || !Array.isArray(field)) {
-      continue;
-    }
-
-    const items: JsonRecord[] = [];
-
-    for (const item of field) {
-      if (!isPlainObject(item)) {
-        continue;
-      }
-
-      items.push(item);
-    }
-
-    return items;
-  }
-
-  return [];
 }

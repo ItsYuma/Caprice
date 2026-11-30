@@ -41,27 +41,22 @@ export function CapricePage(props: CapricePageProps) {
 }
 
 function closeWindow(): void {
-  if (!("__TAURI_INTERNALS__" in window)) {
-    return;
-  }
-
-  void getCurrentWindow()
-    .close()
-    .then(
-      () => undefined,
-      () => undefined,
-    );
+  runWindow((current) => current.close());
 }
 
 function dragWindow(): void {
+  runWindow((current) => current.startDragging());
+}
+
+function runWindow(
+  action: (current: ReturnType<typeof getCurrentWindow>) => Promise<void>,
+): void {
   if (!("__TAURI_INTERNALS__" in window)) {
     return;
   }
 
-  void getCurrentWindow()
-    .startDragging()
-    .then(
-      () => undefined,
-      () => undefined,
-    );
+  void action(getCurrentWindow()).then(
+    () => undefined,
+    () => undefined,
+  );
 }

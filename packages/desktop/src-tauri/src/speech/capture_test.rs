@@ -1,12 +1,11 @@
 use std::sync::Mutex;
 
-use super::{note_failure, push_sample, take_fresh, Captured};
+use super::{note_failure, push_sample, take_fresh, CaptureState, Captured};
 
 #[test]
 fn a_full_buffer_records_the_failure_and_stops_appending() {
     let captured = Mutex::new(Captured {
-        samples: vec![0.25],
-        failure: None,
+        state: CaptureState::Recording(vec![0.25]),
     });
     assert!(push_sample(&captured, 0.5, 2));
     assert!(!push_sample(&captured, 0.75, 2));
@@ -22,8 +21,7 @@ fn a_full_buffer_records_the_failure_and_stops_appending() {
 #[test]
 fn a_microphone_error_is_kept() {
     let captured = Mutex::new(Captured {
-        samples: Vec::new(),
-        failure: None,
+        state: CaptureState::Recording(Vec::new()),
     });
     note_failure(&captured, "microphone closed: device lost".to_string());
     note_failure(&captured, "microphone closed: later".to_string());

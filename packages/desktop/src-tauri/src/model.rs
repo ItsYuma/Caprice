@@ -1,7 +1,7 @@
 mod runtime;
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -39,120 +39,172 @@ struct Ticket {
     cancel: watch::Receiver<bool>,
 }
 
+enum RequestState {
+    PendingCancel,
+    InFlight(Flight),
+    Finished,
+}
+
 struct Flights {
     next: u64,
-    inflight: HashMap<String, Flight>,
-    pending: VecDeque<String>,
-    finished: VecDeque<String>,
+    entries: HashMap<String, RequestState>,
+    pending_order: VecDeque<String>,
+    finished_order: VecDeque<String>,
 }
 
 impl Flights {
     fn new() -> Self {
         Self {
             next: 1,
-            inflight: HashMap::new(),
-            pending: VecDeque::new(),
-            finished: VecDeque::new(),
+            entries: HashMap::new(),
+            pending_order: VecDeque::new(),
+            finished_order: VecDeque::new(),
         }
     }
 
     fn begin(&mut self, request_id: &str) -> Result<Ticket, String> {
+        enum Seen {
+            Pending,
+            Busy,
+            Done,
+            Fresh,
+        }
+
         let id = require_id(request_id)?;
-
-        if take_pending(&mut self.pending, id) {
-            self.remember(id);
-            return Err("cancelled".to_string());
+        let seen = match self.entries.get(id) {
+            Some(RequestState::PendingCancel) => Seen::Pending,
+            Some(RequestState::InFlight(_)) => Seen::Busy,
+            Some(RequestState::Finished) => Seen::Done,
+            None => Seen::Fresh,
+        };
+        match seen {
+            Seen::Pending => {
+                self.drop_pending(id);
+                self.remember(id);
+                Err("cancelled".to_string())
+            }
+            Seen::Busy => Err("request id is already in use".to_string()),
+            Seen::Done => Err("request id is already finished".to_string()),
+            Seen::Fresh => Ok(self.open_flight(id)),
         }
-
-        if self.inflight.contains_key(id) {
-            return Err("request id is already in use".to_string());
-        }
-
-        if self.finished.iter().any(|done| done == id) {
-            return Err("request id is already finished".to_string());
-        }
-
-        let generation = self.next;
-        self.next = self.next.wrapping_add(1);
-        let (sender, cancel) = watch::channel(false);
-        self.inflight.insert(
-            id.to_string(),
-            Flight {
-                generation,
-                cancel: sender,
-            },
-        );
-
-        Ok(Ticket {
-            id: id.to_string(),
-            generation,
-            cancel,
-        })
     }
 
     fn cancel(&mut self, request_id: &str) -> Result<(), String> {
+        enum Step {
+            Close,
+            Keep,
+            Arm,
+        }
+
         let id = require_id(request_id)?;
-
-        let failed = match self.inflight.get(id) {
-            Some(flight) => flight.cancel.send(true).is_err(),
-            None => false,
+        let step = match self.entries.get(id) {
+            Some(RequestState::InFlight(flight)) => {
+                if flight.cancel.send(true).is_err() {
+                    Step::Close
+                } else {
+                    Step::Keep
+                }
+            }
+            Some(RequestState::PendingCancel | RequestState::Finished) => Step::Keep,
+            None => Step::Arm,
         };
-
-        if failed {
-            self.inflight.remove(id);
-            self.remember(id);
-            return Ok(());
+        match step {
+            Step::Close => {
+                self.entries.remove(id);
+                self.remember(id);
+                Ok(())
+            }
+            Step::Keep => Ok(()),
+            Step::Arm => {
+                self.arm_pending(id);
+                Ok(())
+            }
         }
-
-        if self.inflight.contains_key(id) || self.finished.iter().any(|done| done == id) {
-            return Ok(());
-        }
-
-        if self.pending.iter().any(|pending| pending == id) {
-            return Ok(());
-        }
-
-        if self.pending.len() == PENDING_CAP {
-            self.pending.pop_front();
-        }
-
-        self.pending.push_back(id.to_string());
-        Ok(())
     }
 
     fn finish(&mut self, ticket: &Ticket) {
-        let current = self
-            .inflight
-            .get(&ticket.id)
-            .map(|flight| flight.generation);
-
-        if current == Some(ticket.generation) {
-            self.inflight.remove(&ticket.id);
-        } else if current.is_some() {
-            return;
+        enum Step {
+            Close,
+            Keep,
+            Archive,
         }
 
-        self.pending.retain(|pending| pending != &ticket.id);
-        self.remember(&ticket.id);
+        let step = match self.entries.get(&ticket.id) {
+            Some(RequestState::InFlight(flight)) if flight.generation == ticket.generation => {
+                Step::Close
+            }
+            Some(RequestState::InFlight(_)) => Step::Keep,
+            Some(RequestState::PendingCancel | RequestState::Finished) | None => Step::Archive,
+        };
+        match step {
+            Step::Close => {
+                self.entries.remove(&ticket.id);
+                self.drop_pending(&ticket.id);
+                self.remember(&ticket.id);
+            }
+            Step::Keep => {}
+            Step::Archive => {
+                self.drop_pending(&ticket.id);
+                self.remember(&ticket.id);
+            }
+        }
+    }
+
+    fn open_flight(&mut self, id: &str) -> Ticket {
+        let generation = self.next;
+        self.next = self.next.wrapping_add(1);
+        let (sender, cancel) = watch::channel(false);
+        self.entries.insert(
+            id.to_string(),
+            RequestState::InFlight(Flight {
+                generation,
+                cancel: sender,
+            }),
+        );
+        Ticket {
+            id: id.to_string(),
+            generation,
+            cancel,
+        }
+    }
+
+    fn arm_pending(&mut self, id: &str) {
+        if self.pending_order.len() == PENDING_CAP {
+            if let Some(old) = self.pending_order.pop_front() {
+                if matches!(self.entries.get(&old), Some(RequestState::PendingCancel)) {
+                    self.entries.remove(&old);
+                }
+            }
+        }
+        self.entries
+            .insert(id.to_string(), RequestState::PendingCancel);
+        self.pending_order.push_back(id.to_string());
+    }
+
+    fn drop_pending(&mut self, id: &str) {
+        let before = self.pending_order.len();
+        self.pending_order.retain(|item| item != id);
+        if self.pending_order.len() != before
+            && matches!(self.entries.get(id), Some(RequestState::PendingCancel))
+        {
+            self.entries.remove(id);
+        }
     }
 
     fn remember(&mut self, id: &str) {
-        if self.finished.iter().any(|done| done == id) {
+        if matches!(self.entries.get(id), Some(RequestState::Finished)) {
             return;
         }
-
-        if self.finished.len() == FINISHED_CAP {
-            self.finished.pop_front();
+        if self.finished_order.len() == FINISHED_CAP {
+            if let Some(old) = self.finished_order.pop_front() {
+                if matches!(self.entries.get(&old), Some(RequestState::Finished)) {
+                    self.entries.remove(&old);
+                }
+            }
         }
-
-        self.finished.push_back(id.to_string());
+        self.entries.insert(id.to_string(), RequestState::Finished);
+        self.finished_order.push_back(id.to_string());
     }
-}
-
-fn take_pending(pending: &mut VecDeque<String>, id: &str) -> bool {
-    let before = pending.len();
-    pending.retain(|item| item != id);
-    pending.len() != before
 }
 
 fn require_id(request_id: &str) -> Result<&str, String> {
@@ -188,16 +240,16 @@ impl ModelState {
         request_id: String,
     ) -> Result<String, String> {
         let ticket = {
-            let mut flights = lock(&self.inner.flights);
+            let mut flights = crate::lock(&self.inner.flights);
             flights.begin(&request_id)?
         };
         let result = self.dispatch(&ticket, body).await;
-        lock(&self.inner.flights).finish(&ticket);
+        crate::lock(&self.inner.flights).finish(&ticket);
         result
     }
 
     pub(crate) fn cancel(&self, request_id: &str) -> Result<(), String> {
-        lock(&self.inner.flights).cancel(request_id)
+        crate::lock(&self.inner.flights).cancel(request_id)
     }
 
     async fn dispatch(&self, ticket: &Ticket, body: String) -> Result<String, String> {
@@ -327,8 +379,9 @@ fn load_settings() -> Result<Settings, String> {
     let model = read_model(&env_var("CAPRICE_MODEL"))?;
     let api_key = env_var("CAPRICE_MODEL_API_KEY").trim().to_string();
     let protocol = read_protocol(&env_var("CAPRICE_MODEL_PROTOCOL"))?;
-    let (deadline, timeout_ms) = duration_ms("CAPRICE_MODEL_DEADLINE_MS", MODEL_DEADLINE_MS)?;
-    let (ready, _) = duration_ms("CAPRICE_MODEL_READY_MS", READY_DEADLINE_MS)?;
+    let (deadline, timeout_ms) =
+        crate::settings::duration_ms("CAPRICE_MODEL_DEADLINE_MS", MODEL_DEADLINE_MS)?;
+    let (ready, _) = crate::settings::duration_ms("CAPRICE_MODEL_READY_MS", READY_DEADLINE_MS)?;
     let (kind, executable) = read_runtime()?;
     let (origin, host, readiness) = endpoint_target(&url)?;
 
@@ -424,29 +477,6 @@ fn endpoint_target(url: &reqwest::Url) -> Result<(String, String, String), Strin
     let ollama_host = format!("{bracket}:{port}");
     let readiness = format!("{origin}/api/tags");
     Ok((origin, ollama_host, readiness))
-}
-
-fn duration_ms(name: &str, default_ms: u64) -> Result<(Duration, u64), String> {
-    match std::env::var(name) {
-        Err(_) => Ok((Duration::from_millis(default_ms), default_ms)),
-        Ok(raw) => parse_ms(name, raw.trim(), default_ms),
-    }
-}
-
-fn parse_ms(name: &str, raw: &str, default_ms: u64) -> Result<(Duration, u64), String> {
-    if raw.is_empty() {
-        return Ok((Duration::from_millis(default_ms), default_ms));
-    }
-
-    let ms: u64 = raw
-        .parse()
-        .map_err(|_| format!("{name} is not a whole number of milliseconds"))?;
-
-    if ms == 0 {
-        return Err(format!("{name} is not a whole number of milliseconds"));
-    }
-
-    Ok((Duration::from_millis(ms), ms))
 }
 
 fn build_client() -> Result<reqwest::Client, String> {
@@ -548,13 +578,6 @@ fn show_transport(err: reqwest::Error) -> String {
         "the model timed out".to_string()
     } else {
         "the model request failed".to_string()
-    }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
     }
 }
 
